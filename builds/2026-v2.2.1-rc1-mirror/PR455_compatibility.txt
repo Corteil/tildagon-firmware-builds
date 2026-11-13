@@ -1,0 +1,24 @@
+diff --git a/drivers/tildagon_frontboard/tildagon_frontboard.c b/drivers/tildagon_frontboard/tildagon_frontboard.c
+@@
+-    aw9523b_irq_register( &ext_pin[2], ls1, cy8cmbrx_cb, NULL );
++    aw9523b_irq_register( &ext_pin[2], ls1, cy8cmbrx_cb);
+@@
+-void cy8cmbrx_cb( void* args ,uint8_t event )
++void cy8cmbrx_cb( aw9523b_device_t *dev __attribute__((unused)),
++                  aw9523b_pin_t pin __attribute__((unused)),
++                  uint8_t event __attribute__((unused)) )
+ {
+diff --git a/drivers/tildagon_frontboard/tildagon_frontboard.h b/drivers/tildagon_frontboard/tildagon_frontboard.h
+@@
+ #ifndef TILDAGON_FRONTBOARD_H
+ #define TILDAGON_FRONTBOARD_H
+ 
++#include "aw9523b.h"
++
+@@
+-extern void cy8cmbrx_cb( void* args ,uint8_t event );
++extern void cy8cmbrx_cb( aw9523b_device_t *dev, aw9523b_pin_t pin, uint8_t event );
+diff --git a/drivers/tildagon_power/tildagon_power.c b/drivers/tildagon_power/tildagon_power.c
+@@
+-                cy8cmbrx_cb( NULL, GPIO_INTR_NEGEDGE );
++                cy8cmbrx_cb( NULL, ls1, GPIO_INTR_NEGEDGE );
