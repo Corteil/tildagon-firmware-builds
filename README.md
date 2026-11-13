@@ -30,7 +30,7 @@ docker pull ghcr.io/emfcamp/esp_idf:v5.5.1
 ```sh
 scripts/build.sh builds/2026-v2.2.1-rc1-mirror               # full build
 scripts/build.sh builds/2026-v2.2.1-rc1-mirror --no-merge    # rebuild tree as is
-scripts/flash.sh out/2026-v2.2.1-rc1-mirror                   # badge in bootloader mode
+scripts/flash.sh out/2026-v2.2.1-rc1-mirror                   # badge plugged in, running or in bootloader
 ```
 
 `build.sh` resets `work/<name>/badge-2024-software` to the base tag, merges
@@ -39,9 +39,13 @@ each PR at its pinned commit in the listed order, copies in
 `scripts/firstTime.sh` (MicroPython patches) and builds. The output and a
 `BUILD_INFO.txt` (head commit, PRs, image) go to `out/<name>/`.
 
-**Bootloader mode:** power off from the menu, hold BOOP while plugging USB
-in and keep holding a few seconds (it enumerates as `303a:1001`). After
-flashing, unplug and replug to boot. `flash.sh` writes the bootloader,
+**Flashing:** `flash.sh` finds the badge by USB ID. If it's running
+MicroPython it reboots it into the ROM bootloader with `machine.bootloader()`
+over the REPL, so no buttons are needed; after flashing it resets the badge
+into the new firmware. Give a port as the second argument to skip detection.
+If the badge doesn't answer on its REPL, enter the bootloader by hand: power
+off from the menu, hold BOOP while plugging USB in and keep holding a few
+seconds (it enumerates as `303a:1001`). `flash.sh` writes the bootloader,
 partition table, OTA data and app only; the filesystem with your apps and
 settings is left alone. The EMF [web flasher](https://emfcamp.github.io/badge-2024-software/)
 installs stock firmware and removes these changes.
