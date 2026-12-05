@@ -12,10 +12,10 @@ index 1eeae83..bb10cde 100644
  # Add the current directory as an include directory.
 diff --git a/drivers/tildagon_usb/tildagon_usbhost.c b/drivers/tildagon_usb/tildagon_usbhost.c
 new file mode 100644
-index 0000000..528c543
+index 0000000..94659c9
 --- /dev/null
 +++ b/drivers/tildagon_usb/tildagon_usbhost.c
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,328 @@
 +// usbhost: the Tildagon's second USB-C port (J8) as a USB host.
 +//
 +// The ESP32-S3 has one USB OTG controller. Normally MicroPython runs it as a USB
@@ -47,6 +47,7 @@ index 0000000..528c543
 +
 +#include "freertos/FreeRTOS.h"
 +#include "freertos/task.h"
++#include "freertos/idf_additions.h"
 +#include "freertos/semphr.h"
 +#include "freertos/stream_buffer.h"
 +#include "esp_log.h"
@@ -108,6 +109,16 @@ index 0000000..528c543
 +    return true;
 +}
 +
++// Any new USB device: note its IDs (the CDC driver has no getter for them).
++static volatile uint16_t new_vid = 0, new_pid = 0;
++static void new_dev_cb(usb_device_handle_t usb_dev) {
++    const usb_device_desc_t *desc = NULL;
++    if (usb_host_get_device_descriptor(usb_dev, &desc) == ESP_OK && desc) {
++        new_vid = desc->idVendor;
++        new_pid = desc->idProduct;
++    }
++}
++
 +static void dev_event_cb(const cdc_acm_host_dev_event_data_t *ev, void *arg) {
 +    if (ev->type == CDC_ACM_HOST_DEVICE_DISCONNECTED) {
 +        dev_gone = true;              // the open task closes it
@@ -135,11 +146,8 @@ index 0000000..528c543
 +                // Many MicroPython boards (the TiDAL among them) only send with
 +                // DTR (and RTS) set, like a terminal does.
 +                cdc_acm_host_set_control_line_state(h, true, true);
-+                const usb_device_desc_t *desc = NULL;
-+                if (cdc_acm_host_get_device_desc(h, &desc) == ESP_OK && desc) {
-+                    dev_vid = desc->idVendor;
-+                    dev_pid = desc->idProduct;
-+                }
++                dev_vid = new_vid;
++                dev_pid = new_pid;
 +                xStreamBufferReset(rx_stream);
 +                dev_gone = false;
 +                xSemaphoreTake(dev_lock, portMAX_DELAY);
@@ -216,7 +224,7 @@ index 0000000..528c543
 +        .driver_task_stack_size = 4096,
 +        .driver_task_priority = 10,
 +        .xCoreID = TASK_CORE,
-+        .new_dev_cb = NULL,
++        .new_dev_cb = new_dev_cb,
 +    };
 +    err = cdc_acm_host_install(&drv_cfg);
 +    if (err != ESP_OK) {
