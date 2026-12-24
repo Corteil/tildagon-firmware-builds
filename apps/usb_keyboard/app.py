@@ -5,6 +5,7 @@ Hexpansion sends them, so apps that take that keyboard take this one.
 """
 
 import asyncio
+import time
 
 import settings
 from app import App
@@ -13,6 +14,7 @@ from events.keyboard import KEYBOARD_BUTTONS
 from system.eventbus import eventbus
 
 from . import hid
+from .testing import KeyTest, MouseTest
 
 try:
     import usbhost
@@ -65,6 +67,7 @@ class UsbKeyboardApp(App):
         self.move_ms = 0
         self.last = ""
         self.error = ""
+        self.test = None  # the KeyTest or MouseTest page, while it is shown
         eventbus.on(ButtonDownEvent, self._down, self)
 
     # ---- the page --------------------------------------------------------
@@ -79,7 +82,18 @@ class UsbKeyboardApp(App):
         if which.find_parent_in_group("Keyboard") or which.find_parent_in_group("Mouse"):
             return
         if BUTTON_TYPES["CANCEL"] in which:
-            self.minimise()
+            if self.test:
+                self.test = None
+            else:
+                self.minimise()
+        elif BUTTON_TYPES["UP"] in which or BUTTON_TYPES["DOWN"] in which:
+            if usbhost:
+                pages = (None, KeyTest, MouseTest)
+                at = pages.index(type(self.test) if self.test else None)
+                page = pages[(at + (1 if BUTTON_TYPES["DOWN"] in which else -1)) % len(pages)]
+                self.test = page() if page else None
+        elif BUTTON_TYPES["CONFIRM"] in which and self.test and self.on():
+            self.test.clear()
         elif BUTTON_TYPES["CONFIRM"] in which:
             self.switch(not self.on())
         elif BUTTON_TYPES["LEFT"] in which or BUTTON_TYPES["RIGHT"] in which:
@@ -89,13 +103,30 @@ class UsbKeyboardApp(App):
         ctx.save()
         ctx.rgb(0, 0, 0).rectangle(-120, -120, 240, 240).fill()
         ctx.text_align, ctx.text_baseline = ctx.CENTER, ctx.MIDDLE
+        if self.test and self.ready():
+            self.test.draw(ctx, self.layout)
         for text, y, size, colour in self.lines():
             ctx.font_size = size
             ctx.rgb(*colour).move_to(0, y).text(text)
         ctx.restore()
 
+    def ready(self):
+        """Is there something for the test page to test?"""
+        kind = hid.Keyboard if isinstance(self.test, KeyTest) else hid.Mouse
+        return self.on() and any(isinstance(d, kind) for d in self.devices.values())
+
     def lines(self):
         white, grey, green, red = (1, 1, 1), (0.6, 0.6, 0.6), (0.3, 1, 0.4), (1, 0.4, 0.3)
+        if self.test:
+            out = [(self.test.title, -99, 13, grey), ("C: clear  F: back", 101, 12, grey)]
+            if not self.on():
+                out[1] = ("F: back", 101, 12, grey)
+                out += [("USB is off", -10, 22, white), ("C: switch it on", 16, 17, grey)]
+                if self.error:
+                    out.append((self.error[:28], 42, 15, red))
+            elif not self.ready():
+                out.append(("Plug in a " + ("keyboard" if isinstance(self.test, KeyTest) else "mouse"), 0, 20, white))
+            return out
         out = [("USB keyboard", -82, 24, white)]
         if usbhost is None:
             return out + [("Needs the badge firmware", -14, 17, red), ("with the usbhost module", 8, 17, red),
@@ -114,8 +145,9 @@ class UsbKeyboardApp(App):
             out.append(("While on, the computer", -20, 16, grey))
             out.append(("on the other port is cut off", 0, 16, grey))
         out.append(("Layout: " + self.layout, 32, 18, white))
-        out.append(("C: on/off  Left/right: layout", 62, 14, grey))
-        out.append(("F: leave, it stays on", 82, 14, grey))
+        out.append(("C: on/off  Left/right: layout", 56, 14, grey))
+        out.append(("Up/down: test pages", 74, 14, grey))
+        out.append(("F: leave, it stays on", 92, 14, grey))
         return out
 
     # ---- on and off ------------------------------------------------------
@@ -170,6 +202,8 @@ class UsbKeyboardApp(App):
             device = self.devices.get(got[0])
             if isinstance(device, hid.Keyboard):
                 self.keys(device.report(got[1]))
+                if isinstance(self.test, KeyTest):
+                    self.test.report(got[0], got[1], device)
                 self.light(got[0], device)
             elif device:
                 buttons = device.buttons
@@ -200,6 +234,8 @@ class UsbKeyboardApp(App):
         self.lights.pop(i, None)
         if isinstance(device, hid.Keyboard):
             self.keys(device.release())
+            if isinstance(self.test, KeyTest):
+                self.test.forget(i)
         else:
             device.buttons = 0
             self.moved(device)
@@ -231,6 +267,11 @@ class UsbKeyboardApp(App):
         dx, dy, wheel = mouse.take()
         if MouseEvent:  # before a click, so that it lands where the mouse went
             eventbus.emit(MouseEvent(dx, dy, wheel, mouse.buttons))
+        if isinstance(self.test, MouseTest):
+            buttons = 0
+            for d in self.devices.values():
+                buttons |= d.buttons if isinstance(d, hid.Mouse) else 0
+            self.test.moved(dx, dy, wheel, buttons, time.ticks_ms())
         for mask, which in CLICKS:
             down = any(isinstance(d, hid.Mouse) and d.buttons & mask for d in self.devices.values())
             if down != self.clicked.get(mask, False):

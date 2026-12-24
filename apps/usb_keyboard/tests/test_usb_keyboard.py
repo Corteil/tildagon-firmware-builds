@@ -4,6 +4,10 @@ It also runs on MicroPython for Linux (micropython tests/test_usb_keyboard.py).
 """
 
 import sys
+import time
+
+if not hasattr(time, "ticks_ms"):  # not MicroPython
+    time.ticks_ms = lambda: int(time.time() * 1000)
 
 HERE = __file__.rsplit("/", 1)[0] if "/" in __file__ else "."
 sys.path.insert(0, HERE + "/..")
@@ -133,6 +137,7 @@ module("usbhost", active=usb.active, start=usb.start, stop=usb.stop, hid_changes
        hid_devices=usb.hid_devices, hid_read=usb.hid_read, hid_leds=usb.hid_leds)
 module("app", App=App)
 from usb_keyboard.app import UsbKeyboardApp
+from usb_keyboard import testing
 
 # A common wheel mouse: 3 buttons and padding, then X, Y and the wheel, a byte each
 MOUSE = bytes([5, 1, 9, 2, 0xA1, 1, 9, 1, 0xA1, 0, 5, 9, 0x19, 1, 0x29, 3, 0x15, 0, 0x25, 1, 0x95, 3, 0x75, 1, 0x81, 2,
@@ -308,6 +313,137 @@ def test_app_page():
     assert all(len(text) * size * 0.5 < 235 for text, y, size, c in app.lines())
     app._down(Down(Button("C", "TwentyTwentySix", SYSTEM["CONFIRM"])))
     assert not usb.running
+
+
+UP, DOWN, C, F = [Button(n, "TwentyTwentySix", SYSTEM[s]) for n, s in
+                  (("A", "UP"), ("D", "DOWN"), ("C", "CONFIRM"), ("F", "CANCEL"))]
+
+
+class Ctx:
+    """Keeps the words, and the boxes as (colour, x, y, width, height)."""
+    CENTER, MIDDLE = "center", "middle"
+
+    def __init__(self):
+        self.words, self.boxes, self.colour, self.y = [], [], None, 0
+
+    def rgb(self, *colour):
+        self.colour = colour
+        return self
+
+    def move_to(self, x, y):
+        self.y = y
+        return self
+
+    def text(self, words):
+        assert (len(words) * self.font_size * 0.25) ** 2 + self.y ** 2 < 120 ** 2, words
+        self.words.append(words)
+        return self
+
+    def rectangle(self, *box):
+        self.boxes.append((self.colour,) + box)
+        return self
+
+    def __getattr__(self, name):
+        return lambda *a: self
+
+
+def drawn(app):
+    ctx = Ctx()
+    app.draw(ctx)
+    for colour, x, y, wide, high in ctx.boxes[1:]:  # all on the round screen
+        for cx in (x, x + wide):
+            for cy in (y, y + high):
+                assert cx * cx + cy * cy < 120 ** 2, (x, y, wide, high)
+    return ctx
+
+
+def coloured(app, colour):
+    return sum(1 for b in drawn(app).boxes if b[0] == colour)
+
+
+def test_keys_are_all_on_the_page():
+    for layout, other in (("UK", 0x31), ("US", 0x32)):
+        spots = testing.places(layout)
+        shown = {p[0] for p in spots}
+        named = {u for u in range(4, 0x66) if hid.key_name(u, False, hid.NUM, layout)[0] or u in hid.LOCKS}
+        assert named - shown == ({other} if layout == "UK" else {other, 0x64}), (layout, named - shown)
+        assert {testing.MOD + n for n in range(8)} <= shown
+        taken = sorted((y, x, x + w) for u, x, y, w in spots)
+        assert all(a[0] != b[0] or a[2] < b[1] for a, b in zip(taken, taken[1:]))  # none overlap
+
+
+def test_keyboard_page():
+    app = start()
+    app._down(Down(DOWN))
+    assert isinstance(app.test, testing.KeyTest) and "Press the keys" in drawn(app).words
+    bus.take()
+    usb.waiting = [(1, keys(0, 4))]
+    app.poll(10)
+    assert bus.take() == ["+A"]  # still sent
+    assert "a" in drawn(app).words and coloured(app, testing.DOWN) == 1
+    usb.waiting = [(1, keys(0x20, 0x1F, 5))]
+    app.poll(10)
+    assert app.test.held() == 3 and app.test.most == 3 and app.test.last == '"'
+    assert coloured(app, testing.DOWN) == 3 and coloured(app, testing.TRIED) == 1
+    for data, want in ((keys(0), '"'), (keys(2), "Left Shift"), (keys(2, 0x1F), '"'), (keys(2), '"'),
+                       (keys(0, 0x39), "Caps Lock on"), (keys(0), "Caps Lock on"), (keys(0, 5), "B"), (keys(0), "B"),
+                       (keys(0, 0x39), "Caps Lock off"), (keys(0, 0x87), "No name"), (keys(0, 0x3B), "F2"),
+                       (keys(0, 1, 1, 1, 1, 1, 1), "Too many at once"), (keys(0, 0x28), "ENTER")):
+        usb.waiting = [(1, data)]
+        app.poll(10)
+        assert app.test.last == want, (app.test.last, want)
+        drawn(app)
+    assert coloured(app, testing.DOWN) == 2  # Enter's two parts, in the UK layout
+    for which in (KEYS["ENTER"], Button("ESCAPE", "Keyboard", SYSTEM["CANCEL"]), Button("UP", "Keyboard", SYSTEM["UP"])):
+        app._down(Down(which))
+        assert isinstance(app.test, testing.KeyTest) and app.test.tried  # those are being tried
+    app._down(Down(Button("RIGHT", "Joystick", SYSTEM["RIGHT"])))
+    assert app.layout == "US" and coloured(app, testing.DOWN) == 1
+    app._down(Down(Button("RIGHT", "Joystick", SYSTEM["RIGHT"])))
+    usb.unplug(1)
+    app.poll(10)
+    assert app.test.held() == 0 and "Plug in a keyboard" in drawn(app).words
+    app._down(Down(C))
+    assert usb.running and not app.test.tried
+    app._down(Down(F))
+    assert app.test is None and usb.running
+
+
+def test_mouse_page():
+    app = start()
+    app._down(Down(UP))
+    page = app.test
+    assert isinstance(page, testing.MouseTest)
+    usb.waiting = [(2, bytes([0, 20, 0xF6, 1]))]
+    app.move_ms = 0
+    app.poll(10)
+    assert (page.far_x, page.far_y, page.wheel, page.last) == (20, -10, 1, "Wheel up")
+    for down, want in ((1, "Left"), (0, "Left"), (2, "Right"), (6, "Middle"), (0, "Middle")):
+        usb.waiting = [(2, bytes([down, 0, 0, 0]))]
+        app.poll(10)
+        assert page.last == want and page.buttons == down, page.last
+        assert coloured(app, testing.DOWN) == bin(down).count("1")
+    assert page.tried == 7 and page.marks == [(10, -5)] * 3
+    page.moved(0, 0, 0, 1, 5000), page.moved(0, 0, 0, 0, 5050), page.moved(0, 0, 0, 1, 5230)
+    assert page.last == "Left again, 230 ms"
+    for d in (-3000, 6000):  # it stays in its box; the count goes on
+        page.moved(d, d, 0, 0, 6000)
+        drawn(app)
+    assert (page.far_x, page.x) == (3020, 170)
+    app._down(Down(C))
+    assert usb.running and (page.far_x, page.tried, page.marks) == (0, 0, [])
+    app._down(Down(DOWN))
+    assert app.test is None
+
+
+def test_pages_with_usb_off():
+    app = start()
+    app.switch(False)
+    app._down(Down(DOWN))
+    assert "USB is off" in drawn(app).words
+    app._down(Down(C))
+    assert usb.running and isinstance(app.test, testing.KeyTest)
+    drawn(app)
 
 
 for _name, _test in sorted(globals().copy().items()):

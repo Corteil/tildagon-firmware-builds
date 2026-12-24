@@ -113,6 +113,14 @@ only been compiled, never run on a badge.
 
 `apps/usb_keyboard/` is the app that goes with it. It sends the keys as the Keyboard
 Hexpansion does. Copy the folder to `/apps/usb_keyboard/`, open **USB keyboard** and press C.
+The badge's up and down buttons go to two test pages, C clears them and F goes back:
+
+- **Keyboard test**: a drawing of the keys. Yellow is down, green has been pressed. It names the last
+  key as it would be typed, with its USB number, and counts the most keys down at once. Left and right
+  change the layout. Keys that aren't in the drawing still show their number.
+- **Mouse test**: the buttons, a pointer, marks where it was clicked, the total movement and wheel
+  turns, and the time between two left clicks.
+
 Tests: `python3 apps/usb_keyboard/tests/test_usb_keyboard.py`.
 
 Limits:
@@ -129,8 +137,9 @@ Limits:
 First test, in this order, with a computer on the other port to copy files first:
 
 1. `tildagon/usb_startstop.py` from brain slug with J8 empty: the REPL comes back each time.
-2. The mouse alone in J8: the page says `1 mouse`; move, click, wheel.
-3. The Raspberry Pi keyboard alone: `1 keyboard`. This is the first test of a hub.
+2. The mouse alone in J8: the page says `1 mouse`; move, click, wheel on the mouse test page.
+3. The Raspberry Pi keyboard alone: `1 keyboard`. This is the first test of a hub. Every key on
+   the keyboard test page.
 4. The mouse in the keyboard's own socket: `1 keyboard, 1 mouse`.
 5. Switch off with everything plugged in: the REPL comes back. Then on again, and unplug and
    replug each.
