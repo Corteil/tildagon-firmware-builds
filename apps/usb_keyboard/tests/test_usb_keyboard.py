@@ -268,7 +268,11 @@ def test_app_mouse():
     usb.waiting = [(2, bytes([1, 0, 0, 0])), (2, bytes([0, 0, 0, 0]))]  # quicker than a look
     app.poll(10)
     assert [e for e in bus.take() if isinstance(e, str)] == ["+CLICK", "-CLICK"]
+    usb.waiting = [(2, bytes([0, 9, 0, 0])), (2, bytes([1, 0, 0, 0])), (2, bytes([0, 0, 0, 0]))]
+    app.poll(10)
+    assert bus.take()[:2] == [(9, 0, 0, 1), "+CLICK"]  # moved first
     usb.waiting = [(2, bytes([0, 1, 1, 0]))] * 10
+    app.move_ms = 0
     app.poll(10)
     assert bus.take() == [(10, 10, 0, 0)]
     usb.waiting = [(2, bytes([0, 1, 0, 0]))]

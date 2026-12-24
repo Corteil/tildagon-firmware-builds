@@ -229,14 +229,14 @@ class UsbKeyboardApp(App):
 
     def moved(self, mouse):
         dx, dy, wheel = mouse.take()
+        if MouseEvent:  # before a click, so that it lands where the mouse went
+            eventbus.emit(MouseEvent(dx, dy, wheel, mouse.buttons))
         for mask, which in CLICKS:
             down = any(isinstance(d, hid.Mouse) and d.buttons & mask for d in self.devices.values())
             if down != self.clicked.get(mask, False):
                 self.clicked[mask] = down
                 press(which, down)
         self.notches = max(-MAX_NOTCHES, min(MAX_NOTCHES, self.notches + wheel))
-        if MouseEvent:
-            eventbus.emit(MouseEvent(dx, dy, wheel, mouse.buttons))
         self.last = "Mouse %d" % mouse.buttons if mouse.buttons else "Mouse"
 
     def turn(self, ms):
