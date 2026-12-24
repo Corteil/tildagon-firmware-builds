@@ -128,6 +128,9 @@ one, and grey when USB is off. The badge's left and right buttons change the pag
 
 Tests: `python3 apps/usb_keyboard/tests/test_usb_keyboard.py`.
 
+`apps/serial_link/` puts the badge's REPL on a hexpansion port, so that a computer can still reach the badge while
+USB host is on: see [Serial link](#serial-link).
+
 Limits:
 
 - While it is on, the computer on the other port is cut off (one USB controller for both):
@@ -149,3 +152,40 @@ First test, in this order, with a computer on the other port to copy files first
 5. Switch off with everything plugged in: the REPL comes back. Then on again, and unplug and
    replug each.
 6. The TiDAL with brain slug's `usb_demo.py`, to check serial still works.
+
+## Serial link
+
+`apps/serial_link/` moves the REPL that the firmware already runs on the chip's serial port 0 to two pins of a
+hexpansion port. It works beside the USB one, and shows `print`, errors and the messages of a crash. It needs no
+special firmware. **Status:** only tested on a computer (2026-12-24), against the firmware's source.
+
+Wire a proto hexpansion to a Raspberry Pi Debug Probe's UART socket, or another **3.3 V** serial adapter:
+
+| Hexpansion | Pad | Probe |
+|---|---|---|
+| HS_F, the badge sends | 12 | RX |
+| HS_G, the badge receives | 13 | TX |
+| GND | 14 | GND |
+
+Leave 3V3 unconnected: each side has its own power. 330 ohm to 1 k in each signal line protects the pins.
+
+Copy the folder to `/apps/serial_link/` and open **Serial link**. Pick the port, then C on **Link**. If something with
+an EEPROM is in that port it asks first. **At start-up** adds a few lines to the badge's `boot.py`, between two
+marks, and takes them out again; the rest of that file is left alone. Turn it off before another hexpansion goes in
+that port.
+
+With two serial devices plugged in, always tell `mpremote` which:
+
+```sh
+ls -l /dev/serial/by-id/
+mpremote connect /dev/ttyACM1 repl          # the probe's port
+mpremote connect /dev/ttyACM1 resume fs ls
+```
+
+- 115200 baud: 10 KB takes about a second to copy.
+- The line `uart: call uart_driver_install API first` as it switches on is normal. MicroPython moves the pins and
+  then asks for a setting this port doesn't have; the app checks the chip's registers to see that they moved.
+- The first lines after a restart, from the chip itself, aren't shown.
+- Ctrl-C stops the badge's apps, as over USB. Restart it afterwards.
+
+Tests: `python3 apps/serial_link/tests/test_serial_link.py`, or with `micropython`.
