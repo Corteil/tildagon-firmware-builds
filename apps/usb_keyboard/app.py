@@ -38,6 +38,8 @@ KEYBOARD, MOUSE = 1, 2
 TICK_MS = 10
 WHEEL_MS = 60  # a notch is a press this long, so apps that look once a frame see it
 MAX_NOTCHES = 5
+PAUSE, GAP = 500, 600  # ms: as the app opens, C and F are ignored until they have been up for PAUSE
+HELD = 1000  # ms: with no C or F for this long, its release was missed
 MOVE_MS = 30  # movement is sent this often at most; clicks at once
 
 _buttons = {"LCTRL": Button("LCTRL", "Keyboard", KEYBOARD_BUTTONS.get("CTRL"))}
@@ -82,12 +84,36 @@ class UsbKeyboardApp(App):
         self.last = ""
         self.error = ""
         self.test = None  # the KeyTest or MouseTest page, while it is shown
+        self.stuck = False  # the USB host wouldn't stop: starting it again would crash the badge
+        self.held_down = {}  # C and F while down: when the badge last sent it. It repeats a held button
+        self.updated = self.paused = time.ticks_add(time.ticks_ms(), -2 * GAP)
         eventbus.on(ButtonDownEvent, self._down, self)
+        eventbus.on(ButtonUpEvent, self._up, self)
 
     # ---- the page --------------------------------------------------------
 
     def update(self, delta):
+        now = time.ticks_ms()
+        if time.ticks_diff(now, self.updated) > GAP:  # just come to the front, or USB took long to stop
+            self.paused = now
+            self.held_down = {}
+        self.updated = now
         return True
+
+    def _repeated(self, name):
+        """Is this C or F the badge repeating a held one, or left from opening the app?"""
+        now = time.ticks_ms()
+        if time.ticks_diff(now, self.updated) > GAP or time.ticks_diff(now, self.paused) < PAUSE:
+            self.paused = now
+            return True
+        last = self.held_down.get(name)
+        self.held_down[name] = now
+        return last is not None and time.ticks_diff(now, last) < HELD
+
+    def _up(self, event):
+        for name in ("CANCEL", "CONFIRM"):
+            if BUTTON_TYPES[name] in event.button:
+                self.held_down.pop(name, None)
 
     def _down(self, event):
         # The badge's own buttons only: Enter or a click here is someone trying the
@@ -100,6 +126,8 @@ class UsbKeyboardApp(App):
             if BUTTON_TYPES[n] in which:
                 name = n
                 break
+        if name in ("CANCEL", "CONFIRM") and self._repeated(name):
+            return
         step = {"LEFT": -1, "RIGHT": 1, "UP": -1, "DOWN": 1}.get(name)
         if self.editing:
             if name in ("CANCEL", "CONFIRM"):
@@ -118,6 +146,7 @@ class UsbKeyboardApp(App):
         elif name == "CONFIRM":
             if PAGES[self.page] == "options":
                 self.editing, self.picked = True, 0
+                self.error = self.error if self.stuck else ""
             elif self.test and self.on():
                 self.test.clear()
             else:
@@ -175,14 +204,14 @@ class UsbKeyboardApp(App):
             out = [("Options", -84, 20, white)]
             if self.editing:
                 return out + [("Up/down: pick", 68, 14, grey), ("Left/right: change", 84, 14, grey),
-                              ("C: done", 100, 14, grey)]
+                              (self.error[:22] or "C: done", 100, 14, red if self.error else grey)]
             return out + [("C: change them", 74, 14, grey), ("Left/right: pages", 92, 14, grey)]
         if self.test:
             out = [(self.test.title, -99, 13, grey)]
             if self.ready():
                 out.append(("C: clear", 101, 12, grey))
             if not self.on():
-                out += [("USB is off", -10, 22, white), ("C: switch it on", 16, 17, grey)]
+                out += [("USB is off", -10, 22, white), ("" if self.stuck else "C: switch it on", 16, 17, grey)]
                 if self.error:
                     out.append((self.error[:28], 42, 15, red))
             elif not self.ready():
@@ -209,7 +238,8 @@ class UsbKeyboardApp(App):
             out.append(("USB is off", 0, 20, white))
             out.append(("While on, the computer on", 21, 13, grey))
             out.append(("the other port is cut off", 36, 13, grey))
-        out.append(("C: switch " + ("off" if self.on() else "on"), 58, 15, white))
+        if not self.stuck:
+            out.append(("C: switch " + ("off" if self.on() else "on"), 58, 15, white))
         out.append(("Left/right: options, tests", 76, 13, grey))
         out.append(("F: leave, it stays on" if self.on() else "F: leave", 93, 13, grey))
         return out
@@ -222,6 +252,8 @@ class UsbKeyboardApp(App):
     def switch(self, on):
         if usbhost is None:
             return
+        if self.stuck:
+            return
         self.error = ""
         try:
             if on:
@@ -232,6 +264,7 @@ class UsbKeyboardApp(App):
                 usbhost.stop()
         except OSError as e:
             self.error = str(e)
+            self.stuck = not on
 
     def set_option(self, name, value):
         self.options[name] = value
@@ -243,7 +276,10 @@ class UsbKeyboardApp(App):
                     device.locks = device.locks & ~hid.NUM | (hid.NUM if value == "on" else 0)
                     self.light(i, device)
         settings.set("usb_keyboard_" + name, value)
-        settings.save()
+        try:
+            settings.save()
+        except OSError as e:  # from here it would stop the app, and the keyboard with it
+            self.error = "Not saved: %s" % e
 
     # ---- all the time ----------------------------------------------------
 
@@ -256,13 +292,15 @@ class UsbKeyboardApp(App):
                     self.error = "%s: %s" % (type(e).__name__, e)
                 await asyncio.sleep_ms(TICK_MS)
             else:
+                if self.devices or self.notch:  # another app switched it off
+                    self.let_go()
                 await asyncio.sleep_ms(200)
 
     def poll(self, ms):
         changes = usbhost.hid_changes()
         if changes != self.changes:
-            self.changes = changes
             self.look()
+            self.changes = changes  # after it: if that failed, look again
         for _ in range(64):  # enough for all that can be waiting
             got = usbhost.hid_read()
             if got is None:

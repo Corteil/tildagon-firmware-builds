@@ -149,7 +149,7 @@ def parse(desc):
             low = None
         elif tag == 0x80:  # input
             at = bits.get(report, 0)
-            if not value & 1 and usages and count <= 64:  # not padding
+            if not value & 1 and usages and count <= 64 and 0 < size <= 32:  # not padding
                 fields = reports.setdefault(report, {})
                 for k in range(count):
                     usage = usages[min(k, len(usages) - 1)]

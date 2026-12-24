@@ -243,10 +243,41 @@ def test_odd_descriptors():
     assert hid.Mouse(b"").reports is hid._BOOT
 
 
+class Clock:
+    """The app's time: now is moved on by the tests."""
+    now = 10000
+
+    def ticks_ms(self):
+        return self.now
+
+    def ticks_add(self, a, b):
+        return a + b
+
+    def ticks_diff(self, a, b):
+        return a - b
+
+
+clock = app_module.time = Clock()
+
+
+def wait(app, ms):
+    for _ in range(ms // 50):
+        clock.now += 50
+        app.update(50)
+
+
+def tap(app, which):
+    wait(app, 100)
+    app._down(Down(which))
+    app._up(Up(which))
+
+
 def start():
     usb.__init__()
     bus.take()
     app = UsbKeyboardApp()
+    app.update(0)
+    wait(app, 600)
     app.switch(True)
     usb.plug(1, 1, 0x04D9, 6, b"")
     usb.plug(2, 2, 0x093A, 0x2510, MOUSE)
@@ -312,20 +343,20 @@ def test_app_wheel():
 
 def test_app_page():
     app = start()
-    app._down(Down(KEYS["ENTER"]))
-    app._down(Down(Button("CLICK", "Mouse", SYSTEM["CONFIRM"])))
+    tap(app, KEYS["ENTER"])
+    tap(app, Button("CLICK", "Mouse", SYSTEM["CONFIRM"]))
     assert usb.running
     words = drawn(app).words
     assert "1 keyboard, 1 mouse" in words and "C: switch off" in words
     left, right = [Button(n, "Joystick", SYSTEM[n]) for n in ("LEFT", "RIGHT")]
     seen = []
     for which in (right, right, right, right, left, left, left, left):
-        app._down(Down(which))
+        tap(app, which)
         seen.append(app.lines()[0][0])
         drawn(app)
     assert seen == ["Options", "Keyboard test", "Mouse test", "USB keyboard",
                     "Mouse test", "Keyboard test", "Options", "USB keyboard"]
-    app._down(Down(Button("C", "TwentyTwentySix", SYSTEM["CONFIRM"])))
+    tap(app, Button("C", "TwentyTwentySix", SYSTEM["CONFIRM"]))
     assert not usb.running and "C: switch on" in drawn(app).words
     app.switch(True)
     assert "On, plug something in" in drawn(app).words
@@ -355,7 +386,7 @@ UP, DOWN, C, F, LEFT, RIGHT = [Button(n, "TwentyTwentySix", SYSTEM[s]) for n, s 
 
 def push(app, *buttons):
     for which in buttons:
-        app._down(Down(which))
+        tap(app, which)
 
 
 class Ctx:
@@ -436,7 +467,7 @@ def test_keyboard_page():
         drawn(app)
     assert coloured(app, testing.DOWN) == 2  # Enter's two parts, in the UK layout
     for which in (KEYS["ENTER"], Button("ESCAPE", "Keyboard", SYSTEM["CANCEL"]), Button("UP", "Keyboard", SYSTEM["UP"])):
-        app._down(Down(which))
+        tap(app, which)
         assert isinstance(app.test, testing.KeyTest) and app.test.tried  # those are being tried
     app.set_option("layout", "US")
     assert coloured(app, testing.DOWN) == 1
@@ -444,7 +475,7 @@ def test_keyboard_page():
     usb.unplug(1)
     app.poll(10)
     assert app.test.held() == 0 and "Plug in a keyboard" in drawn(app).words
-    app._down(Down(C))
+    tap(app, C)
     assert usb.running and not app.test.tried
     push(app, F)
     assert app.test is None and app.page == 0 and usb.running
@@ -471,7 +502,7 @@ def test_mouse_page():
         page.moved(d, d, 0, 0, 6000)
         drawn(app)
     assert (page.far_x, page.x) == (3020, 170)
-    app._down(Down(C))
+    tap(app, C)
     assert usb.running and (page.far_x, page.tried, page.marks) == (0, 0, [])
     push(app, RIGHT)
     assert app.test is None
@@ -547,9 +578,146 @@ def test_pages_with_usb_off():
     app.switch(False)
     push(app, RIGHT, RIGHT)
     assert "USB is off" in drawn(app).words
-    app._down(Down(C))
+    tap(app, C)
     assert usb.running and isinstance(app.test, testing.KeyTest)
     drawn(app)
+
+
+def hold(app, which, ms=6000):
+    app._down(Down(which))
+    for _ in range(ms // 300):
+        wait(app, 300)
+        app._down(Down(which))
+
+
+def test_a_held_c_switches_once():
+    app = start()
+    hold(app, C)
+    assert not usb.running
+    app._up(Up(C))
+    tap(app, C)
+    assert usb.running
+    push(app, RIGHT, C)
+    hold(app, F)
+    assert not app.editing and app.page == 1  # it only ended the editing
+
+
+def test_opening_with_a_long_c():
+    usb.__init__()
+    app = UsbKeyboardApp()
+    hold(app, C)
+    assert not usb.running
+    wait(app, 600)
+    tap(app, C)
+    assert usb.running
+    app._down(Down(C))  # its release goes to another app
+    clock.now += 5000
+    hold(app, C)
+    wait(app, 600)
+    tap(app, C)
+    assert usb.running  # off, then on
+
+
+def test_a_slow_stop():
+    app = start()
+    real = usb.stop
+
+    def slow():
+        clock.now += 3000
+        real()
+
+    app_module.usbhost.stop = slow
+    try:
+        hold(app, C)
+    finally:
+        app_module.usbhost.stop = real
+    assert not usb.running
+
+
+def test_a_stop_that_fails():
+    app = start()
+
+    def stop():
+        usb.running = False
+        raise OSError("USB host did not stop (259): reset the badge")
+
+    real, app_module.usbhost.stop = app_module.usbhost.stop, stop
+    try:
+        tap(app, C)
+    finally:
+        app_module.usbhost.stop = real
+    tap(app, C)
+    assert not usb.running and "reset the badge" in app.error
+    words = drawn(app).words
+    assert not [w for w in words if w.startswith("C: switch")]
+
+
+def test_options_that_cannot_be_saved():
+    app = start()
+
+    def full():
+        raise OSError(28)
+
+    settings = app_module.settings
+    real, settings.save = settings.save, full
+    try:
+        app.set_option("layout", "US")
+    finally:
+        settings.save = real
+        store.clear()
+    assert app.devices[1].layout == "US"
+    push(app, RIGHT)
+    app.editing = True
+    assert [w for w in drawn(app).words if w.startswith("Not saved")]
+
+
+def test_switched_off_by_another_app():
+    app = start()
+    usb.waiting = [(1, keys(0, 4))]
+    app.poll(10)
+    bus.take()
+    usb.running = False
+
+    class Enough(Exception):
+        pass
+
+    def sleep_ms(ms):
+        raise Enough
+
+    real = app_module.asyncio
+    app_module.asyncio = Module()
+    app_module.asyncio.sleep_ms = sleep_ms
+    try:
+        app.background_task().send(None)
+    except Enough:
+        pass
+    finally:
+        app_module.asyncio = real
+    assert bus.take() == ["-A"] and not app.devices
+
+
+def test_a_look_that_fails_is_tried_again():
+    app = start()
+    usb.plug(3, 1, 1, 1, b"")
+    real = usb.hid_devices
+
+    def full():
+        raise MemoryError
+
+    app_module.usbhost.hid_devices = full
+    try:
+        app.poll(10)
+    except MemoryError:
+        pass
+    app_module.usbhost.hid_devices = real
+    app.poll(10)
+    assert 3 in app.devices
+
+
+def test_a_field_of_no_size():
+    m = hid.Mouse(MOUSE.replace(b"\x75\x08", b"\x75\x00"))
+    m.report(bytes([1, 2, 3, 4]))
+    assert m.reports is hid._BOOT and m.dx == 2
 
 
 for _name, _test in sorted(globals().copy().items()):
