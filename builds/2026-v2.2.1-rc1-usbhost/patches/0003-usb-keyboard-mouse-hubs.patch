@@ -1,0 +1,607 @@
+diff --git a/drivers/tildagon_usb/tildagon_usbhost.c b/drivers/tildagon_usb/tildagon_usbhost.c
+index 94659c9..f2d55b8 100644
+--- a/drivers/tildagon_usb/tildagon_usbhost.c
++++ b/drivers/tildagon_usb/tildagon_usbhost.c
+@@ -10,8 +10,11 @@
+ // J8's 5 V is switched by the firmware's own attach handling (FUSB302 sees the
+ // device's CC pull-down), not by this module.
+ //
+-// Supported so far: one USB serial (CDC-ACM) device, e.g. a 2022 TiDAL badge, a
+-// Pico, an ESP32 board.
++// Supported: one USB serial (CDC-ACM) device, e.g. a 2022 TiDAL badge, a Pico, an
++// ESP32 board; and keyboards and mice (HID, boot interfaces), up to MAX_HID of
++// them. Either can be behind a hub (CONFIG_USB_HOST_HUBS_SUPPORTED). The S3 has 8
++// USB channels: a hub takes 2, each device 1 and each keyboard or mouse 1 more, so
++// other HID interfaces (media keys) are left alone.
+ //
+ //   import usbhost
+ //   usbhost.start()
+@@ -20,6 +23,13 @@
+ //   usbhost.write(b"PING\n")     # bytes written
+ //   usbhost.read(64, 100)        # up to 64 bytes, waiting up to 100 ms
+ //   usbhost.any()                # bytes waiting
++//   usbhost.hid_changes()        # goes up when a keyboard or mouse comes or goes
++//   usbhost.hid_devices()        # [(id, kind, vid, pid, report descriptor), ...]
++//                                # kind 1 = keyboard, 2 = mouse
++//   usbhost.hid_read()           # (id, report) or None. A keyboard's report is the
++//                                # 8-byte boot report; a mouse's is as its
++//                                # descriptor says
++//   usbhost.hid_leds(id, bits)   # keyboard lights: 1 num, 2 caps, 4 scroll lock
+ //   usbhost.stop()
+ 
+ #include <string.h>
+@@ -35,6 +45,9 @@
+ #include "esp_log.h"
+ #include "usb/usb_host.h"
+ #include "usb/cdc_acm_host.h"
++#include "usb/hid_host.h"
++#include "freertos/queue.h"
++#include "esp_heap_caps.h"
+ 
+ #include "tusb.h"
+ #include "usb.h"                      // usb_phy_init(), usb_phy_deinit() (patched)
+@@ -59,27 +72,71 @@ static cdc_acm_dev_hdl_t cdc_dev = NULL;
+ static volatile bool dev_gone = false;
+ static uint16_t dev_vid = 0, dev_pid = 0;
+ 
++// Serial devices seen and not yet opened. Only these are given to the CDC driver:
++// asked for "any" device it takes the first one that isn't a hub, a keyboard say,
++// and fails on it for ever.
++#define MAX_SERIAL 4
++typedef struct {
++    uint16_t vid, pid;
++    uint8_t itf;
++    bool used;
++} serial_t;
++static serial_t serials[MAX_SERIAL];
++static portMUX_TYPE serial_mux = portMUX_INITIALIZER_UNLOCKED;
++
++// Keyboards and mice.
++#define MAX_HID     4
++#define HID_REPORTS 32                // reports kept for Python; the oldest goes first
++#define HID_BYTES   64                // the longest report at full speed
++typedef struct {
++    uint8_t len;
++    uint8_t data[HID_BYTES];
++} hid_report_t;
++typedef struct {
++    hid_host_device_handle_t handle;  // NULL: the slot is free
++    int id;                           // never used twice, so Python can't mix two up
++    uint8_t kind;                     // HID_PROTOCOL_KEYBOARD or _MOUSE
++    bool ready;                       // set up: Python may see it
++    bool failed;                      // a transfer failed: the open task restarts it
++    int16_t leds;                     // lights to set, or -1
++    uint16_t vid, pid;
++    uint8_t *desc;
++    size_t desc_len;
++    hid_report_t *ring;
++    uint8_t head, count;
++} hid_slot_t;
++static hid_slot_t hids[MAX_HID];
++static SemaphoreHandle_t hid_lock = NULL;   // held only for copying
++static QueueHandle_t hid_new = NULL;        // handles waiting for the open task
++static int hid_next_id = 0;
++static volatile int hid_changed = 0;
++
+ static void set_mux(bool host) {
+     aw9523b_pin_set_output(&ext_pin[USB_SEL_EXPANDER], USB_SEL_PIN, host);
+ }
+ 
+-// ESP-IDF USB host library events. Runs until stop() asks it to finish, then
+-// frees every device so usb_host_uninstall() can run.
++// ESP-IDF USB host library events. Runs until stop() asks it to finish (all the
++// drivers are gone by then), then frees every device and takes the last events, or
++// usb_host_uninstall() refuses.
+ static void usb_lib_task_fn(void *arg) {
+-    bool freeing = false;
+-    while (true) {
++    bool freeing = false, all_free = false;
++    for (int left = 40; left > 0;) {
+         uint32_t flags = 0;
+-        usb_host_lib_handle_events(pdMS_TO_TICKS(50), &flags);
+-        if (lib_exit) {
+-            if (!freeing) {
+-                freeing = true;
+-                if (usb_host_device_free_all() == ESP_OK) {
+-                    break;            // nothing was attached
+-                }
+-            }
+-            if (flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) {
+-                break;
+-            }
++        esp_err_t err = usb_host_lib_handle_events(pdMS_TO_TICKS(50), &flags);
++        if (!lib_exit) {
++            continue;
++        }
++        left--;
++        if (!freeing) {
++            freeing = true;
++            all_free = usb_host_device_free_all() == ESP_OK;
++            continue;
++        }
++        if (flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) {
++            all_free = true;
++        }
++        if (all_free && err == ESP_ERR_TIMEOUT && flags == 0) {
++            break;
+         }
+     }
+     xSemaphoreGive(lib_done);
+@@ -91,14 +148,45 @@ static bool rx_cb(const uint8_t *data, size_t len, void *arg) {
+     return true;
+ }
+ 
+-// Any new USB device: note its IDs (the CDC driver has no getter for them).
+-static volatile uint16_t new_vid = 0, new_pid = 0;
++// Any new USB device: is there a serial port on it? If so keep its IDs and the
++// interface, for the open task. That is a CDC control interface, or else a vendor
++// interface (USB to serial chips, tried as before).
+ static void new_dev_cb(usb_device_handle_t usb_dev) {
+     const usb_device_desc_t *desc = NULL;
+-    if (usb_host_get_device_descriptor(usb_dev, &desc) == ESP_OK && desc) {
+-        new_vid = desc->idVendor;
+-        new_pid = desc->idProduct;
++    const usb_config_desc_t *cfg = NULL;
++    if (usb_host_get_device_descriptor(usb_dev, &desc) != ESP_OK || !desc ||
++        usb_host_get_active_config_descriptor(usb_dev, &cfg) != ESP_OK || !cfg) {
++        return;
++    }
++    int cdc = -1, vendor = -1, offset = 0;
++    const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
++    while ((d = usb_parse_next_descriptor_of_type(d, cfg->wTotalLength, USB_B_DESCRIPTOR_TYPE_INTERFACE, &offset)) != NULL) {
++        const usb_intf_desc_t *itf = (const usb_intf_desc_t *)d;
++        if (itf->bInterfaceClass == USB_CLASS_COMM && cdc < 0) {
++            cdc = itf->bInterfaceNumber;
++        } else if (itf->bInterfaceClass == USB_CLASS_VENDOR_SPEC && vendor < 0) {
++            vendor = itf->bInterfaceNumber;
++        }
++    }
++    int itf = cdc >= 0 ? cdc : vendor;
++    if (itf < 0) {
++        return;
+     }
++    portENTER_CRITICAL(&serial_mux);
++    int at = -1;
++    for (int i = 0; i < MAX_SERIAL; i++) {
++        if (serials[i].used && serials[i].vid == desc->idVendor && serials[i].pid == desc->idProduct) {
++            at = i;                   // the same one again
++            break;
++        }
++        if (!serials[i].used && at < 0) {
++            at = i;
++        }
++    }
++    if (at >= 0) {
++        serials[at] = (serial_t) { .vid = desc->idVendor, .pid = desc->idProduct, .itf = itf, .used = true };
++    }
++    portEXIT_CRITICAL(&serial_mux);
+ }
+ 
+ static void dev_event_cb(const cdc_acm_host_dev_event_data_t *ev, void *arg) {
+@@ -109,9 +197,173 @@ static void dev_event_cb(const cdc_acm_host_dev_event_data_t *ev, void *arg) {
+     }
+ }
+ 
+-// Opens the first CDC-ACM device that appears, closes it when it goes, and
+-// opens the next. cdc_acm_host_open() must not run in the driver's callbacks,
+-// so it lives here.
++// ---- keyboards and mice ----
++
++// The slot of a handle, with hid_lock held.
++static hid_slot_t *hid_find(hid_host_device_handle_t h) {
++    for (int i = 0; i < MAX_HID; i++) {
++        if (hids[i].handle == h) {
++            return &hids[i];
++        }
++    }
++    return NULL;
++}
++
++static void hid_forget(hid_host_device_handle_t h) {
++    xSemaphoreTake(hid_lock, portMAX_DELAY);
++    hid_slot_t *s = h ? hid_find(h) : NULL;
++    if (s) {
++        free(s->desc);
++        free(s->ring);
++        memset(s, 0, sizeof(*s));
++        hid_changed++;
++    }
++    xSemaphoreGive(hid_lock);
++}
++
++// One keyboard's or mouse's events (the HID driver's task).
++static void hid_event_cb(hid_host_device_handle_t h, const hid_host_interface_event_t event, void *arg) {
++    if (event == HID_HOST_INTERFACE_EVENT_INPUT_REPORT) {
++        xSemaphoreTake(hid_lock, portMAX_DELAY);
++        hid_slot_t *s = hid_find(h);
++        if (s && s->ring) {
++            // Full: drop the oldest. A keyboard's report is every key that is down,
++            // so the newest puts right whatever was lost.
++            if (s->count == HID_REPORTS) {
++                s->head = (s->head + 1) % HID_REPORTS;
++                s->count--;
++            }
++            hid_report_t *r = &s->ring[(s->head + s->count) % HID_REPORTS];
++            size_t len = 0;
++            if (hid_host_device_get_raw_input_report_data(h, r->data, HID_BYTES, &len) == ESP_OK && len) {
++                r->len = len;
++                s->count++;
++            }
++        }
++        xSemaphoreGive(hid_lock);
++    } else if (event == HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR) {
++        xSemaphoreTake(hid_lock, portMAX_DELAY);
++        hid_slot_t *s = hid_find(h);
++        if (s) {
++            s->failed = true;
++        }
++        xSemaphoreGive(hid_lock);
++    } else if (event == HID_HOST_INTERFACE_EVENT_DISCONNECTED) {
++        hid_forget(h);
++        hid_host_device_close(h);     // the driver waits for this second close
++    }
++}
++
++// A new HID interface. Its set-up waits for transfers that this task carries, so
++// the open task does it.
++static void hid_driver_cb(hid_host_device_handle_t h, const hid_host_driver_event_t event, void *arg) {
++    if (event == HID_HOST_DRIVER_EVENT_CONNECTED) {
++        xQueueSend(hid_new, &h, 0);
++    }
++}
++
++static void hid_set_up(hid_host_device_handle_t h) {
++    hid_host_dev_params_t p;
++    if (hid_host_device_get_params(h, &p) != ESP_OK ||
++        (p.proto != HID_PROTOCOL_KEYBOARD && p.proto != HID_PROTOCOL_MOUSE)) {
++        return;
++    }
++    hid_report_t *ring = heap_caps_malloc(sizeof(hid_report_t) * HID_REPORTS, MALLOC_CAP_DEFAULT);
++    xSemaphoreTake(hid_lock, portMAX_DELAY);
++    hid_slot_t *s = ring ? hid_find(NULL) : NULL;
++    if (s) {
++        memset(s, 0, sizeof(*s));
++        s->handle = h;
++        s->id = ++hid_next_id;
++        s->kind = p.proto;
++        s->leds = -1;
++        s->ring = ring;
++    }
++    xSemaphoreGive(hid_lock);
++    if (!s) {
++        free(ring);
++        ESP_LOGW(TAG, "no room for another keyboard or mouse");
++        return;
++    }
++    const hid_host_device_config_t cfg = { .callback = hid_event_cb, .callback_arg = NULL };
++    if (hid_host_device_open(h, &cfg) != ESP_OK) {
++        hid_forget(h);
++        return;
++    }
++    // Some devices refuse these; they then work as they were.
++    if (p.sub_class == HID_SUBCLASS_BOOT_INTERFACE) {
++        hid_class_request_set_protocol(h, p.proto == HID_PROTOCOL_KEYBOARD ? HID_REPORT_PROTOCOL_BOOT : HID_REPORT_PROTOCOL_REPORT);
++    }
++    hid_class_request_set_idle(h, 0, 0);      // report only changes
++
++    hid_host_dev_info_t *info = calloc(1, sizeof(*info));
++    if (info) {
++        hid_host_get_device_info(h, info);
++    }
++    size_t len = 0;
++    const uint8_t *desc = hid_host_get_report_descriptor(h, &len);
++    uint8_t *copy = desc && len ? malloc(len) : NULL;
++    if (copy) {
++        memcpy(copy, desc, len);
++    }
++    esp_err_t err = hid_host_device_start(h);
++
++    xSemaphoreTake(hid_lock, portMAX_DELAY);
++    s = hid_find(h);                  // NULL: unplugged meanwhile
++    if (s) {
++        s->desc = copy;
++        s->desc_len = copy ? len : 0;
++        s->vid = info ? info->VID : 0;
++        s->pid = info ? info->PID : 0;
++        s->failed = err != ESP_OK;
++        s->ready = true;
++        hid_changed++;
++        copy = NULL;
++    }
++    xSemaphoreGive(hid_lock);
++    free(copy);
++    free(info);
++}
++
++// New keyboards and mice, restarts after an error, and lights (the open task).
++static void hid_work(void) {
++    hid_host_device_handle_t h;
++    while (running && xQueueReceive(hid_new, &h, 0) == pdTRUE) {
++        hid_set_up(h);
++    }
++    for (int i = 0; i < MAX_HID && running; i++) {
++        xSemaphoreTake(hid_lock, portMAX_DELAY);
++        h = hids[i].ready ? hids[i].handle : NULL;
++        bool failed = hids[i].failed;
++        int leds = hids[i].leds;
++        hids[i].failed = false;
++        hids[i].leds = -1;
++        xSemaphoreGive(hid_lock);
++        if (!h) {
++            continue;
++        }
++        if (failed) {
++            // The driver stops listening after any error. These fail harmlessly if
++            // the device has gone.
++            hid_host_device_stop(h);
++            if (hid_host_device_start(h) != ESP_OK) {
++                xSemaphoreTake(hid_lock, portMAX_DELAY);
++                if (hids[i].handle == h) {
++                    hids[i].failed = true;    // again next time round
++                }
++                xSemaphoreGive(hid_lock);
++            }
++        }
++        if (leds >= 0) {
++            uint8_t b = leds;
++            hid_class_request_set_report(h, HID_REPORT_TYPE_OUTPUT, 0, &b, 1);
++        }
++    }
++}
++
++// Opens the first serial device that appears, closes it when it goes, and opens
++// the next; and does the keyboards' and mice's set-up. None of that may run in the
++// drivers' callbacks, so it lives here.
+ static void open_task_fn(void *arg) {
+     const cdc_acm_host_device_config_t cfg = {
+         .connection_timeout_ms = 200,
+@@ -121,15 +373,22 @@ static void open_task_fn(void *arg) {
+         .data_cb = rx_cb,
+         .user_arg = NULL,
+     };
++    int next = 0, open_at = -1;
+     while (running) {
++        hid_work();
+         if (cdc_dev == NULL) {
++            next = (next + 1) % MAX_SERIAL;
++            portENTER_CRITICAL(&serial_mux);
++            serial_t want = serials[next];
++            portEXIT_CRITICAL(&serial_mux);
+             cdc_acm_dev_hdl_t h = NULL;
+-            if (cdc_acm_host_open(CDC_HOST_ANY_VID, CDC_HOST_ANY_PID, 0, &cfg, &h) == ESP_OK) {
++            if (want.used && cdc_acm_host_open(want.vid, want.pid, want.itf, &cfg, &h) == ESP_OK) {
+                 // Many MicroPython boards (the TiDAL among them) only send with
+                 // DTR (and RTS) set, like a terminal does.
+                 cdc_acm_host_set_control_line_state(h, true, true);
+-                dev_vid = new_vid;
+-                dev_pid = new_pid;
++                dev_vid = want.vid;
++                dev_pid = want.pid;
++                open_at = next;
+                 xStreamBufferReset(rx_stream);
+                 dev_gone = false;
+                 xSemaphoreTake(dev_lock, portMAX_DELAY);
+@@ -142,9 +401,11 @@ static void open_task_fn(void *arg) {
+             cdc_dev = NULL;
+             dev_vid = dev_pid = 0;
+             xSemaphoreGive(dev_lock);
+-        } else {
+-            vTaskDelay(pdMS_TO_TICKS(50));
++            portENTER_CRITICAL(&serial_mux);
++            serials[open_at].used = false;    // plugged in again, it is a new device
++            portEXIT_CRITICAL(&serial_mux);
+         }
++        vTaskDelay(pdMS_TO_TICKS(25));        // always: never keep the core to itself
+     }
+     xSemaphoreTake(dev_lock, portMAX_DELAY);
+     if (cdc_dev) {
+@@ -175,7 +436,13 @@ static mp_obj_t usbhost_start(void) {
+         open_done = xSemaphoreCreateBinary();
+         dev_lock = xSemaphoreCreateMutex();
+         rx_stream = xStreamBufferCreate(RX_BUF_SIZE, 1);
++        hid_lock = xSemaphoreCreateMutex();
++        hid_new = xQueueCreate(8, sizeof(hid_host_device_handle_t));
+     }
++    memset(serials, 0, sizeof(serials));
++    xQueueReset(hid_new);
++    xSemaphoreTake(lib_done, 0);      // left over, if a stop() gave up waiting
++    xSemaphoreTake(open_done, 0);
+ 
+     // 1. Stop being a USB device: the PC sees the badge unplug.
+     if (tusb_inited()) {
+@@ -213,6 +480,19 @@ static mp_obj_t usbhost_start(void) {
+         usbhost_stop();
+         mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("cdc_acm_host_install failed (%d)"), err);
+     }
++    const hid_host_driver_config_t hid_cfg = {
++        .create_background_task = true,
++        .task_priority = 10,
++        .stack_size = 4096,
++        .core_id = TASK_CORE,
++        .callback = hid_driver_cb,
++        .callback_arg = NULL,
++    };
++    err = hid_host_install(&hid_cfg);
++    if (err != ESP_OK) {
++        usbhost_stop();
++        mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("hid_host_install failed (%d)"), err);
++    }
+     xTaskCreatePinnedToCore(open_task_fn, "usbh_open", 4096, NULL, 9, &open_task, TASK_CORE);
+     return mp_const_none;
+ }
+@@ -225,19 +505,31 @@ static mp_obj_t usbhost_stop(void) {
+     MP_THREAD_GIL_EXIT();
+     running = false;
+     if (open_task) {
+-        xSemaphoreTake(open_done, pdMS_TO_TICKS(2000));
++        // A request to a keyboard that has stopped answering takes 5 s to give up,
++        // and a set-up makes several.
++        xSemaphoreTake(open_done, pdMS_TO_TICKS(30000));
+         open_task = NULL;
+     }
++    // Switch the port off: everything on it, behind a hub too, then counts as
++    // unplugged, and the drivers let go of it as they always do.
++    usb_host_lib_set_root_port_power(false);
++    for (int i = 0; i < 40 && hid_host_uninstall() != ESP_OK; i++) {
++        vTaskDelay(pdMS_TO_TICKS(50));
++    }
+     cdc_acm_host_uninstall();
+     lib_exit = true;
+     if (lib_task) {
+-        xSemaphoreTake(lib_done, pdMS_TO_TICKS(2000));
++        xSemaphoreTake(lib_done, pdMS_TO_TICKS(3000));
+         lib_task = NULL;
+     }
+     esp_err_t err = usb_host_uninstall();
++    for (int i = 0; i < MAX_HID; i++) {
++        hid_forget(hids[i].handle);
++    }
+     MP_THREAD_GIL_ENTER();
+     if (err != ESP_OK) {
+-        ESP_LOGW(TAG, "usb_host_uninstall: %d", err);
++        // The host still has the USB hardware: taking it back would crash.
++        mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("USB host did not stop (%d): reset the badge"), err);
+     }
+     device_mode();
+     return mp_const_none;
+@@ -308,6 +600,85 @@ static mp_obj_t usbhost_any(void) {
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_0(usbhost_any_obj, usbhost_any);
+ 
++static mp_obj_t usbhost_hid_changes(void) {
++    return MP_OBJ_NEW_SMALL_INT(hid_changed);
++}
++static MP_DEFINE_CONST_FUN_OBJ_0(usbhost_hid_changes_obj, usbhost_hid_changes);
++
++static mp_obj_t usbhost_hid_devices(void) {
++    mp_obj_t list = mp_obj_new_list(0, NULL);
++    for (int i = 0; hid_lock && i < MAX_HID; i++) {
++        // Copy first: making a Python object can raise, and must not with the lock.
++        uint8_t *desc = NULL;
++        xSemaphoreTake(hid_lock, portMAX_DELAY);
++        hid_slot_t s = hids[i];
++        if (s.ready && s.desc_len && (desc = malloc(s.desc_len)) != NULL) {
++            memcpy(desc, s.desc, s.desc_len);
++        }
++        xSemaphoreGive(hid_lock);
++        if (!s.ready) {
++            continue;
++        }
++        vstr_t v;
++        vstr_init_len(&v, desc ? s.desc_len : 0);
++        if (desc) {
++            memcpy(v.buf, desc, s.desc_len);
++            free(desc);
++        }
++        mp_obj_t t[5] = {
++            MP_OBJ_NEW_SMALL_INT(s.id), MP_OBJ_NEW_SMALL_INT(s.kind),
++            MP_OBJ_NEW_SMALL_INT(s.vid), MP_OBJ_NEW_SMALL_INT(s.pid),
++            mp_obj_new_bytes_from_vstr(&v),
++        };
++        mp_obj_list_append(list, mp_obj_new_tuple(5, t));
++    }
++    return list;
++}
++static MP_DEFINE_CONST_FUN_OBJ_0(usbhost_hid_devices_obj, usbhost_hid_devices);
++
++static mp_obj_t usbhost_hid_read(void) {
++    static uint8_t from = 0;          // take turns, so a mouse can't shut out a keyboard
++    hid_report_t r;
++    int id = 0;
++    if (!running || !hid_lock) {
++        return mp_const_none;
++    }
++    xSemaphoreTake(hid_lock, portMAX_DELAY);
++    for (int i = 0; i < MAX_HID; i++) {
++        hid_slot_t *s = &hids[(from + i) % MAX_HID];
++        if (s->ready && s->count) {
++            r = s->ring[s->head];
++            s->head = (s->head + 1) % HID_REPORTS;
++            s->count--;
++            id = s->id;
++            from = (from + i + 1) % MAX_HID;
++            break;
++        }
++    }
++    xSemaphoreGive(hid_lock);
++    if (!id) {
++        return mp_const_none;
++    }
++    mp_obj_t t[2] = { MP_OBJ_NEW_SMALL_INT(id), mp_obj_new_bytes(r.data, r.len) };
++    return mp_obj_new_tuple(2, t);
++}
++static MP_DEFINE_CONST_FUN_OBJ_0(usbhost_hid_read_obj, usbhost_hid_read);
++
++static mp_obj_t usbhost_hid_leds(mp_obj_t id_in, mp_obj_t bits_in) {
++    int id = mp_obj_get_int(id_in), bits = mp_obj_get_int(bits_in) & 0x1f;
++    if (hid_lock) {
++        xSemaphoreTake(hid_lock, portMAX_DELAY);
++        for (int i = 0; i < MAX_HID; i++) {
++            if (hids[i].ready && hids[i].id == id && hids[i].kind == HID_PROTOCOL_KEYBOARD) {
++                hids[i].leds = bits;  // the open task sends it
++            }
++        }
++        xSemaphoreGive(hid_lock);
++    }
++    return mp_const_none;
++}
++static MP_DEFINE_CONST_FUN_OBJ_2(usbhost_hid_leds_obj, usbhost_hid_leds);
++
+ static const mp_rom_map_elem_t usbhost_globals_table[] = {
+     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_usbhost) },
+     { MP_ROM_QSTR(MP_QSTR_start), MP_ROM_PTR(&usbhost_start_obj) },
+@@ -318,6 +689,10 @@ static const mp_rom_map_elem_t usbhost_globals_table[] = {
+     { MP_ROM_QSTR(MP_QSTR_write), MP_ROM_PTR(&usbhost_write_obj) },
+     { MP_ROM_QSTR(MP_QSTR_read), MP_ROM_PTR(&usbhost_read_obj) },
+     { MP_ROM_QSTR(MP_QSTR_any), MP_ROM_PTR(&usbhost_any_obj) },
++    { MP_ROM_QSTR(MP_QSTR_hid_changes), MP_ROM_PTR(&usbhost_hid_changes_obj) },
++    { MP_ROM_QSTR(MP_QSTR_hid_devices), MP_ROM_PTR(&usbhost_hid_devices_obj) },
++    { MP_ROM_QSTR(MP_QSTR_hid_read), MP_ROM_PTR(&usbhost_hid_read_obj) },
++    { MP_ROM_QSTR(MP_QSTR_hid_leds), MP_ROM_PTR(&usbhost_hid_leds_obj) },
+ };
+ static MP_DEFINE_CONST_DICT(usbhost_globals, usbhost_globals_table);
+ 
+diff --git a/modules/events/mouse.py b/modules/events/mouse.py
+new file mode 100644
+index 0000000..e5652df
+--- /dev/null
++++ b/modules/events/mouse.py
+@@ -0,0 +1,21 @@
++from .input import InputEvent
++
++
++class MouseEvent(InputEvent):
++    """A mouse moved, its wheel turned or a button changed.
++
++    dx, dy: movement since the last event (right and down are positive)
++    wheel: notches turned (up is positive)
++    buttons: held now: 1 left, 2 right, 4 middle
++    """
++
++    __slots__ = ("dx", "dy", "wheel", "buttons")
++
++    def __init__(self, dx=0, dy=0, wheel=0, buttons=0):
++        self.dx = dx
++        self.dy = dy
++        self.wheel = wheel
++        self.buttons = buttons
++
++    def __repr__(self):
++        return f"<{__class__.__name__}: {self.dx} {self.dy} wheel {self.wheel} buttons {self.buttons}>"
+diff --git a/tildagon/sdkconfig.board b/tildagon/sdkconfig.board
+index 397de49..5720678 100644
+--- a/tildagon/sdkconfig.board
++++ b/tildagon/sdkconfig.board
+@@ -53,3 +53,12 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+ 
+ # 1mS tick instead of ESP-IDF default of 10mS
+ CONFIG_FREERTOS_HZ=1000
++
++# USB host (the usbhost module): hubs, such as the one in the Raspberry Pi keyboard.
++CONFIG_USB_HOST_HUBS_SUPPORTED=y
++CONFIG_USB_HOST_HUB_MULTI_LEVEL=y
++# Longer than the 30 ms default: this ESP-IDF counts it from the request for the
++# reset, not from its end, which leaves slow devices behind a hub too little time.
++CONFIG_USB_HOST_EXT_PORT_RESET_RECOVERY_DELAY_MS=100
++# Room for the descriptors of keyboards with many functions
++CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=1024

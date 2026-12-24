@@ -1,0 +1,313 @@
+"""python3 tests/test_usb_keyboard.py: the app on a computer, with stand-ins for the badge.
+
+It also runs on MicroPython for Linux (micropython tests/test_usb_keyboard.py).
+"""
+
+import sys
+
+HERE = __file__.rsplit("/", 1)[0] if "/" in __file__ else "."
+sys.path.insert(0, HERE + "/..")
+sys.path.insert(0, HERE + "/../..")
+
+import hid
+
+
+class Module:
+    pass
+
+
+def module(name, **what):
+    m = Module()
+    m.__name__ = name
+    for k, v in what.items():
+        setattr(m, k, v)
+    sys.modules[name] = m
+    if "." in name:
+        setattr(sys.modules[name.rsplit(".", 1)[0]], name.rsplit(".", 1)[1], m)
+    return m
+
+
+class Button:
+    def __init__(self, name, group, parent=None):
+        self.name, self.group, self.parent = name, group, parent
+
+    def __contains__(self, other):
+        return other is self or (self.parent is not None and other in self.parent)
+
+    def find_parent_in_group(self, group):
+        if self.group == group:
+            return self
+        return self.parent.find_parent_in_group(group) if self.parent else None
+
+
+class Down:
+    def __init__(self, button):
+        self.button = button
+
+
+class Up(Down):
+    pass
+
+
+class MouseEvent:
+    def __init__(self, dx, dy, wheel, buttons):
+        self.what = (dx, dy, wheel, buttons)
+
+
+class App:
+    def __init__(self):
+        pass
+
+    def minimise(self):
+        self.gone = True
+
+
+class Bus:
+    def __init__(self):
+        self.sent = []
+
+    def on(self, *args):
+        pass
+
+    def emit(self, event):
+        self.sent.append(event)
+
+    def take(self):
+        out = []
+        for e in self.sent:
+            if isinstance(e, MouseEvent):
+                out.append(e.what)
+            else:
+                out.append(("-" if isinstance(e, Up) else "+") + e.button.name)
+        self.sent = []
+        return out
+
+
+class UsbHost:
+    def __init__(self):
+        self.running, self.n, self.devs, self.waiting, self.leds = False, 0, [], [], []
+
+    def active(self):
+        return self.running
+
+    def start(self):
+        self.running = True
+
+    def stop(self):
+        self.running = False
+
+    def hid_changes(self):
+        return self.n
+
+    def hid_devices(self):
+        return list(self.devs)
+
+    def hid_read(self):
+        return self.waiting.pop(0) if self.waiting else None
+
+    def hid_leds(self, i, bits):
+        self.leds.append((i, bits))
+
+    def plug(self, *dev):
+        self.devs.append(dev)
+        self.n += 1
+
+    def unplug(self, i):
+        self.devs = [d for d in self.devs if d[0] != i]
+        self.n += 1
+
+
+SYSTEM = {n: Button(n, "System") for n in ("CONFIRM", "CANCEL", "UP", "DOWN", "LEFT", "RIGHT")}
+KEYS = {n: Button(n, "Keyboard") for n in list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!\"#") +
+        ["SPACE", "SHIFT", "CTRL", "ALT"]}
+KEYS["ENTER"] = Button("ENTER", "Keyboard", SYSTEM["CONFIRM"])
+bus, usb, store = Bus(), UsbHost(), {}
+module("settings", get=store.get, set=store.__setitem__, save=lambda: None)
+module("events")
+module("events.input", BUTTON_TYPES=SYSTEM, Button=Button, ButtonDownEvent=Down, ButtonUpEvent=Up)
+module("events.keyboard", KEYBOARD_BUTTONS=KEYS)
+module("events.mouse", MouseEvent=MouseEvent)
+module("system")
+module("system.eventbus", eventbus=bus)
+module("usbhost", active=usb.active, start=usb.start, stop=usb.stop, hid_changes=usb.hid_changes,
+       hid_devices=usb.hid_devices, hid_read=usb.hid_read, hid_leds=usb.hid_leds)
+module("app", App=App)
+from usb_keyboard.app import UsbKeyboardApp
+
+# A common wheel mouse: 3 buttons and padding, then X, Y and the wheel, a byte each
+MOUSE = bytes([5, 1, 9, 2, 0xA1, 1, 9, 1, 0xA1, 0, 5, 9, 0x19, 1, 0x29, 3, 0x15, 0, 0x25, 1, 0x95, 3, 0x75, 1, 0x81, 2,
+               0x95, 1, 0x75, 5, 0x81, 1, 5, 1, 9, 0x30, 9, 0x31, 9, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 8, 0x95, 3,
+               0x81, 6, 0xC0, 0xC0])
+# Report 2 of several, 5 buttons, 12-bit X and Y
+WIDE = bytes([5, 1, 9, 2, 0xA1, 1, 0x85, 2, 9, 1, 0xA1, 0, 5, 9, 0x19, 1, 0x29, 5, 0x15, 0, 0x25, 1, 0x95, 5, 0x75, 1,
+              0x81, 2, 0x95, 1, 0x75, 3, 0x81, 3, 5, 1, 9, 0x30, 9, 0x31, 0x16, 1, 0xF8, 0x26, 0xFF, 7, 0x75, 12,
+              0x95, 2, 0x81, 6, 9, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 8, 0x95, 1, 0x81, 6, 0xC0, 0xC0,
+              0x05, 0x0C, 0x09, 1, 0xA1, 1, 0x85, 3, 0x75, 16, 0x95, 1, 0x19, 0, 0x2A, 0x3C, 2, 0x81, 0, 0xC0])
+
+
+def keys(mods, *usages):
+    return bytes([mods, 0] + list(usages) + [0] * (6 - len(usages)))
+
+
+def typed(kb, *reports):
+    return [("+" if d else "-") + n + ("^" if s else "") for r in reports for n, d, s in kb.report(r)]
+
+
+def test_letters_and_shift():
+    kb = hid.Keyboard()
+    assert typed(kb, keys(0, 4), keys(0)) == ["+A", "-A"]
+    assert typed(kb, keys(2), keys(2, 4), keys(0, 4), keys(0)) == ["+LSHIFT", "+A^", "-LSHIFT", "-A"]
+    assert typed(kb, keys(0, 4), keys(0, 4, 5), keys(0, 5), keys(0)) == ["+A", "+B", "-A", "-B"]
+
+
+def test_shifted_symbol_lets_go_of_itself():
+    kb = hid.Keyboard()  # Shift up first must not leave the ! down
+    assert typed(kb, keys(2, 0x1E), keys(0, 0x1E), keys(0)) == ["+LSHIFT", "+!", "-LSHIFT", "-!"]
+
+
+def test_layouts():
+    uk, us = [{n: hid.key_name(n, True, 0, l)[0] for n in range(0x1E, 0x39)} for l in hid.LAYOUTS]
+    assert (uk[0x1F], uk[0x20], uk[0x34], uk[0x32]) == ('"', "£", "@", "~")
+    assert (us[0x1F], us[0x20], us[0x34], us[0x31]) == ("@", "#", '"', "|")
+    assert hid.key_name(0x32)[0] == "#" and hid.key_name(0x64)[0] == "\\"
+    for layout in hid.LAYOUTS:  # every symbol of ASCII can be typed
+        got = {hid.key_name(u, s, 0, layout)[0] for u in range(256) for s in (False, True)}
+        for code in range(33, 127):
+            if not 97 <= code <= 122:
+                assert chr(code) in got, (layout, chr(code))
+
+
+def test_locks_and_pad():
+    kb = hid.Keyboard()
+    assert typed(kb, keys(0, 0x59), keys(0)) == ["+END", "-END"]
+    assert typed(kb, keys(0, 0x53), keys(0), keys(0, 0x59), keys(0)) == ["+1", "-1"] and kb.locks == hid.NUM
+    typed(kb, keys(0, 0x39), keys(0))
+    assert kb.locks == hid.NUM | hid.CAPS
+    assert typed(kb, keys(0, 4), keys(0), keys(0, 0x1E), keys(0)) == ["+A^", "-A", "+1", "-1"]
+    assert typed(kb, keys(2, 4))[1] == "+A"
+
+
+def test_named_keys_and_modifiers():
+    kb = hid.Keyboard()
+    assert typed(kb, keys(1), keys(0x11), keys(0x10), keys(0)) == ["+LCTRL", "-LCTRL"]  # either Ctrl
+    assert typed(kb, keys(8), keys(0)) == ["+SOLDERPARTY", "-SOLDERPARTY"]
+    assert typed(kb, keys(0, 0x4A), keys(0, 0x4D), keys(0, 0x4C), keys(0)) == [
+        "+HOME", "-HOME", "+END", "-END", "+DELETE", "-DELETE"]
+    assert typed(kb, keys(2, 0x50))[1] == "+LEFT^"
+
+
+def test_too_many_keys_and_short_reports():
+    kb = hid.Keyboard()
+    typed(kb, keys(0, 4))
+    assert typed(kb, keys(0, 1, 1, 1, 1, 1, 1), b"", b"\0") == []
+    assert [n for n, d, s in kb.release()] == ["A"]
+
+
+def test_mouse():
+    m = hid.Mouse(MOUSE)
+    m.report(bytes([1, 5, 0xFB, 1]))
+    m.report(bytes([1, 5, 0xFB, 0]))
+    assert m.buttons == 1 and m.take() == (10, -10, 1) and m.take() == (0, 0, 0)
+    m.report(b"")
+    m.report(b"\x02")  # too short: no movement
+    assert m.buttons == 2 and m.take() == (0, 0, 0)
+
+
+def test_wide_mouse_with_report_ids():
+    m = hid.Mouse(WIDE)
+    m.report(bytes([2, 4, 0xFE, 0x3F, 0x00, 0xFF]))  # x -2, y 3, wheel -1
+    assert m.buttons == 4 and m.take() == (-2, 3, -1)
+    m.report(bytes([3, 0xE9, 0]))  # a volume key
+    assert m.buttons == 4 and m.take() == (0, 0, 0)
+
+
+def test_odd_descriptors():
+    for desc in (b"", b"\x81", b"\xfe", b"\xff" * 40, MOUSE[:30], bytes(range(256))):
+        m = hid.Mouse(desc)
+        m.report(bytes([1, 2, 3, 4]))
+        m.take()
+    assert hid.Mouse(b"").reports is hid._BOOT
+
+
+def start():
+    usb.__init__()
+    bus.take()
+    app = UsbKeyboardApp()
+    app.switch(True)
+    usb.plug(1, 1, 0x04D9, 6, b"")
+    usb.plug(2, 2, 0x093A, 0x2510, MOUSE)
+    app.poll(10)
+    return app
+
+
+def test_app_keyboard():
+    app = start()
+    assert usb.leds == [(1, 0)] and len(app.devices) == 2
+    usb.waiting = [(1, keys(2, 4)), (1, keys(0)), (9, keys(0, 5))]
+    app.poll(10)
+    assert bus.take() == ["+LSHIFT", "+SHIFT", "+A", "-SHIFT", "-A", "-LSHIFT"]
+    usb.waiting = [(1, keys(0, 0x39))]
+    app.poll(10)
+    assert usb.leds[-1] == (1, hid.CAPS)
+
+
+def test_app_unplugged_or_off_lets_go():
+    app = start()
+    usb.waiting = [(1, keys(0, 4)), (2, bytes([1, 0, 0, 0]))]
+    app.poll(10)
+    bus.take()
+    usb.unplug(1)
+    app.poll(10)
+    assert bus.take() == ["-A"]
+    app.switch(False)
+    assert "-CLICK" in bus.take() and not usb.running and not app.devices
+
+
+def test_app_mouse():
+    app = start()
+    usb.waiting = [(2, bytes([1, 0, 0, 0])), (2, bytes([0, 0, 0, 0]))]  # quicker than a look
+    app.poll(10)
+    assert [e for e in bus.take() if isinstance(e, str)] == ["+CLICK", "-CLICK"]
+    usb.waiting = [(2, bytes([0, 1, 1, 0]))] * 10
+    app.poll(10)
+    assert bus.take() == [(10, 10, 0, 0)]
+    usb.waiting = [(2, bytes([0, 1, 0, 0]))]
+    app.poll(10)
+    assert bus.take() == []  # not yet
+    app.poll(10), app.poll(10)
+    assert bus.take() == [(1, 0, 0, 0)]
+
+
+def test_app_wheel():
+    app = start()
+    usb.waiting = [(2, bytes([0, 0, 0, 0xFE]))]
+    app.poll(10)
+    out = bus.take()
+    assert out == [(0, 0, -2, 0), "+WHEELDOWN"], out
+    for _ in range(6):
+        app.poll(10)
+    assert bus.take() == []  # held long enough to be seen
+    for _ in range(40):
+        app.poll(10)
+    assert bus.take() == ["-WHEELDOWN", "+WHEELDOWN", "-WHEELDOWN"]
+
+
+def test_app_page():
+    app = start()
+    app._down(Down(KEYS["ENTER"]))
+    app._down(Down(Button("CLICK", "Mouse", SYSTEM["CONFIRM"])))
+    assert usb.running
+    app._down(Down(Button("RIGHT", "Joystick", SYSTEM["RIGHT"])))
+    assert app.layout == "US" and store["usb_keyboard_layout"] == "US" and app.devices[1].layout == "US"
+    app._down(Down(Button("LEFT", "Joystick", SYSTEM["LEFT"])))
+    assert app.layout == "UK"
+    assert all(len(text) * size * 0.5 < 235 for text, y, size, c in app.lines())
+    app._down(Down(Button("C", "TwentyTwentySix", SYSTEM["CONFIRM"])))
+    assert not usb.running
+
+
+for _name, _test in sorted(globals().copy().items()):
+    if _name.startswith("test_"):
+        _test()
+        print("ok", _name)
+print("ALL OK")

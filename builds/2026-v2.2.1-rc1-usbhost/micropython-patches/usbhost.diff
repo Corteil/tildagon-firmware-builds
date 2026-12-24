@@ -1,7 +1,7 @@
 diff -ruN a/ports/esp32/main/idf_component.yml b/ports/esp32/main/idf_component.yml
 --- a/ports/esp32/main/idf_component.yml	2026-12-05 09:11:57.810805649 +0000
 +++ b/ports/esp32/main/idf_component.yml	2026-12-05 09:11:57.829333625 +0000
-@@ -7,6 +7,11 @@
+@@ -7,6 +7,16 @@
      # Can be removed once fix is released in espressif/tinyusb
      git: https://github.com/micropython/tinyusb-espressif.git
      version: cherrypick/dwc2_zlp_fix
@@ -10,6 +10,11 @@ diff -ruN a/ports/esp32/main/idf_component.yml b/ports/esp32/main/idf_component.
 +    rules:
 +      - if: "target in [esp32s2, esp32s3, esp32p4]"
 +    version: "^2.0.0"
++  # USB keyboards and mice, for the same module
++  espressif/usb_host_hid:
++    rules:
++      - if: "target in [esp32s2, esp32s3, esp32p4]"
++    version: "^1.2.1"
    espressif/esp_hosted:
      rules:
        - if: "target == esp32p4"

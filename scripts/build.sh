@@ -78,11 +78,14 @@ if [ "$MERGE" = 1 ]; then
 fi
 
 cd "$SRC"
+# A tree built before keeps its settings and frozen names: changed sdkconfig files
+# would be ignored, and new names clash.
+B=$SRC/micropython/ports/esp32/build-tildagon
+rm -rf "$B/sdkconfig" "$B/frozen_content.c" "$B/frozen_mpy"
 echo "== Building in $IDF_IMAGE"
 $DOCKER run --rm --env TARGET=esp32s3 -v "$SRC":/firmware \
     -u "$(id -u):$(id -g)" -e HOME=/tmp "$IDF_IMAGE" "$@"
 
-B=$SRC/micropython/ports/esp32/build-tildagon
 mkdir -p "$OUT"
 cp "$B/micropython.bin" "$B/micropython.elf" "$B/bootloader/bootloader.bin" \
    "$B/partition_table/partition-table.bin" "$B/ota_data_initial.bin" "$OUT/"

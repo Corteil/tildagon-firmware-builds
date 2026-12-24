@@ -1,0 +1,258 @@
+"""USB keyboard and mouse on the badge's second USB-C port.
+
+Needs the firmware with the usbhost module. The keys are sent as the Keyboard
+Hexpansion sends them, so apps that take that keyboard take this one.
+"""
+
+import asyncio
+
+import settings
+from app import App
+from events.input import BUTTON_TYPES, Button, ButtonDownEvent, ButtonUpEvent
+from events.keyboard import KEYBOARD_BUTTONS
+from system.eventbus import eventbus
+
+from . import hid
+
+try:
+    import usbhost
+except ImportError:
+    usbhost = None
+if usbhost and not hasattr(usbhost, "hid_read"):
+    usbhost = None  # an earlier build: serial only
+try:
+    from events.mouse import MouseEvent
+except ImportError:
+    MouseEvent = None
+
+LAYOUT = "usb_keyboard_layout"
+KEYBOARD, MOUSE = 1, 2
+TICK_MS = 10
+WHEEL_MS = 60  # a notch is a press this long, so apps that look once a frame see it
+MAX_NOTCHES = 5
+MOVE_MS = 30  # movement is sent this often at most; clicks at once
+
+_buttons = {"LCTRL": Button("LCTRL", "Keyboard", KEYBOARD_BUTTONS.get("CTRL"))}
+# Clicks and the wheel work menus, as the badge's own buttons do
+CLICKS = ((1, Button("CLICK", "Mouse", BUTTON_TYPES["CONFIRM"])),
+          (2, Button("RCLICK", "Mouse", BUTTON_TYPES["CANCEL"])))
+WHEEL_UP = Button("WHEELUP", "Mouse", BUTTON_TYPES["UP"])
+WHEEL_DOWN = Button("WHEELDOWN", "Mouse", BUTTON_TYPES["DOWN"])
+
+
+def button(name):
+    found = KEYBOARD_BUTTONS.get(name) or _buttons.get(name)
+    if found is None:
+        found = _buttons[name] = Button(name, "Keyboard")
+    return found
+
+
+def press(which, down):
+    eventbus.emit((ButtonDownEvent if down else ButtonUpEvent)(button=which))
+
+
+class UsbKeyboardApp(App):
+    def __init__(self):
+        super().__init__()
+        self.layout = settings.get(LAYOUT) if settings.get(LAYOUT) in hid.LAYOUTS else hid.LAYOUTS[0]
+        self.devices = {}  # id: Keyboard or Mouse
+        self.changes = None
+        self.lights = {}
+        self.clicked = {}
+        self.notches = 0
+        self.notch = None  # the wheel button that is down
+        self.notch_ms = 0
+        self.move_ms = 0
+        self.last = ""
+        self.error = ""
+        eventbus.on(ButtonDownEvent, self._down, self)
+
+    # ---- the page --------------------------------------------------------
+
+    def update(self, delta):
+        return True
+
+    def _down(self, event):
+        # The badge's own buttons only: Enter or a click here is someone trying the
+        # keyboard or mouse out, and mustn't switch them off.
+        which = event.button
+        if which.find_parent_in_group("Keyboard") or which.find_parent_in_group("Mouse"):
+            return
+        if BUTTON_TYPES["CANCEL"] in which:
+            self.minimise()
+        elif BUTTON_TYPES["CONFIRM"] in which:
+            self.switch(not self.on())
+        elif BUTTON_TYPES["LEFT"] in which or BUTTON_TYPES["RIGHT"] in which:
+            self.set_layout(hid.LAYOUTS[(hid.LAYOUTS.index(self.layout) + 1) % len(hid.LAYOUTS)])
+
+    def draw(self, ctx):
+        ctx.save()
+        ctx.rgb(0, 0, 0).rectangle(-120, -120, 240, 240).fill()
+        ctx.text_align, ctx.text_baseline = ctx.CENTER, ctx.MIDDLE
+        for text, y, size, colour in self.lines():
+            ctx.font_size = size
+            ctx.rgb(*colour).move_to(0, y).text(text)
+        ctx.restore()
+
+    def lines(self):
+        white, grey, green, red = (1, 1, 1), (0.6, 0.6, 0.6), (0.3, 1, 0.4), (1, 0.4, 0.3)
+        out = [("USB keyboard", -82, 24, white)]
+        if usbhost is None:
+            return out + [("Needs the badge firmware", -14, 17, red), ("with the usbhost module", 8, 17, red),
+                          ("F: leave", 88, 15, grey)]
+        out.append(("ON" if self.on() else "OFF", -50, 26, green if self.on() else grey))
+        if self.error:
+            for i in range(0, min(len(self.error), 84), 28):
+                out.append((self.error[i:i + 28], -14 + i // 28 * 18, 15, red))
+        elif self.on():
+            keyboards = sum(1 for d in self.devices.values() if isinstance(d, hid.Keyboard))
+            mice = len(self.devices) - keyboards
+            out.append(("%d keyboard%s, %d %s" % (keyboards, "" if keyboards == 1 else "s", mice,
+                                                   "mouse" if mice == 1 else "mice"), -20, 17, white))
+            out.append((self.last, 6, 20, green))
+        else:
+            out.append(("While on, the computer", -20, 16, grey))
+            out.append(("on the other port is cut off", 0, 16, grey))
+        out.append(("Layout: " + self.layout, 32, 18, white))
+        out.append(("C: on/off  Left/right: layout", 62, 14, grey))
+        out.append(("F: leave, it stays on", 82, 14, grey))
+        return out
+
+    # ---- on and off ------------------------------------------------------
+
+    def on(self):
+        return usbhost is not None and usbhost.active()
+
+    def switch(self, on):
+        if usbhost is None:
+            return
+        self.error = ""
+        try:
+            if on:
+                self.changes = None
+                usbhost.start()
+            else:
+                self.let_go()
+                usbhost.stop()
+        except OSError as e:
+            self.error = str(e)
+
+    def set_layout(self, layout):
+        self.layout = layout
+        for device in self.devices.values():
+            if isinstance(device, hid.Keyboard):
+                device.layout = layout
+        settings.set(LAYOUT, layout)
+        settings.save()
+
+    # ---- all the time ----------------------------------------------------
+
+    async def background_task(self):
+        while True:
+            if self.on():
+                try:
+                    self.poll(TICK_MS)
+                except Exception as e:  # one odd report must not lose the keyboard
+                    self.error = "%s: %s" % (type(e).__name__, e)
+                await asyncio.sleep_ms(TICK_MS)
+            else:
+                await asyncio.sleep_ms(200)
+
+    def poll(self, ms):
+        changes = usbhost.hid_changes()
+        if changes != self.changes:
+            self.changes = changes
+            self.look()
+        for _ in range(64):  # enough for all that can be waiting
+            got = usbhost.hid_read()
+            if got is None:
+                break
+            device = self.devices.get(got[0])
+            if isinstance(device, hid.Keyboard):
+                self.keys(device.report(got[1]))
+                self.light(got[0], device)
+            elif device:
+                buttons = device.buttons
+                device.report(got[1])
+                if device.buttons != buttons:
+                    self.moved(device)  # so that a quick click isn't lost between two looks
+        self.move_ms -= ms
+        if self.move_ms <= 0:
+            for device in self.devices.values():
+                if isinstance(device, hid.Mouse) and (device.dx or device.dy or device.wheel):
+                    self.moved(device)
+                    self.move_ms = MOVE_MS
+        self.turn(ms)
+
+    def look(self):
+        """Devices have come or gone."""
+        found = {d[0]: d for d in usbhost.hid_devices()}
+        for i in [i for i in self.devices if i not in found]:
+            self.forget(i)
+        for i, d in found.items():
+            if i not in self.devices:
+                self.devices[i] = hid.Keyboard(self.layout) if d[1] == KEYBOARD else hid.Mouse(d[4])
+                if d[1] == KEYBOARD:
+                    self.light(i, self.devices[i])
+
+    def forget(self, i):
+        device = self.devices.pop(i)
+        self.lights.pop(i, None)
+        if isinstance(device, hid.Keyboard):
+            self.keys(device.release())
+        else:
+            device.buttons = 0
+            self.moved(device)
+
+    def let_go(self):
+        for i in list(self.devices):
+            self.forget(i)
+        self.notches = 0
+        if self.notch:
+            press(self.notch, False)
+            self.notch = None
+
+    def light(self, i, keyboard):
+        if self.lights.get(i) != keyboard.locks:
+            self.lights[i] = keyboard.locks
+            usbhost.hid_leds(i, keyboard.locks)
+
+    def keys(self, changes):
+        for name, down, shift in changes:
+            if down and shift:
+                press(button("SHIFT"), True)
+            press(button(name), down)
+            if down and shift:
+                press(button("SHIFT"), False)
+            if down:
+                self.last = ("Shift+" if shift else "") + name
+
+    def moved(self, mouse):
+        dx, dy, wheel = mouse.take()
+        for mask, which in CLICKS:
+            down = any(isinstance(d, hid.Mouse) and d.buttons & mask for d in self.devices.values())
+            if down != self.clicked.get(mask, False):
+                self.clicked[mask] = down
+                press(which, down)
+        self.notches = max(-MAX_NOTCHES, min(MAX_NOTCHES, self.notches + wheel))
+        if MouseEvent:
+            eventbus.emit(MouseEvent(dx, dy, wheel, mouse.buttons))
+        self.last = "Mouse %d" % mouse.buttons if mouse.buttons else "Mouse"
+
+    def turn(self, ms):
+        """The wheel, a notch at a time: a press, then as long let go."""
+        if self.notch_ms > 0:
+            self.notch_ms -= ms
+            return
+        if self.notch:
+            press(self.notch, False)
+            self.notch = None
+            self.notch_ms = WHEEL_MS
+        elif self.notches:
+            self.notch = WHEEL_UP if self.notches > 0 else WHEEL_DOWN
+            self.notches -= 1 if self.notches > 0 else -1
+            press(self.notch, True)
+            self.notch_ms = WHEEL_MS
+
+
+__app_export__ = UsbKeyboardApp
