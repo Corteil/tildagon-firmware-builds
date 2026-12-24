@@ -137,7 +137,7 @@ module("usbhost", active=usb.active, start=usb.start, stop=usb.stop, hid_changes
        hid_devices=usb.hid_devices, hid_read=usb.hid_read, hid_leds=usb.hid_leds)
 module("app", App=App)
 from usb_keyboard.app import OPTIONS as options_list, UsbKeyboardApp
-from usb_keyboard import testing
+from usb_keyboard import app as app_module, testing
 
 # A common wheel mouse: 3 buttons and padding, then X, Y and the wheel, a byte each
 MOUSE = bytes([5, 1, 9, 2, 0xA1, 1, 9, 1, 0xA1, 0, 5, 9, 0x19, 1, 0x29, 3, 0x15, 0, 0x25, 1, 0x95, 3, 0x75, 1, 0x81, 2,
@@ -306,7 +306,8 @@ def test_app_page():
     app._down(Down(KEYS["ENTER"]))
     app._down(Down(Button("CLICK", "Mouse", SYSTEM["CONFIRM"])))
     assert usb.running
-    drawn(app)
+    words = drawn(app).words
+    assert "1 keyboard, 1 mouse" in words and "C: switch off" in words
     left, right = [Button(n, "Joystick", SYSTEM[n]) for n in ("LEFT", "RIGHT")]
     seen = []
     for which in (right, right, right, right, left, left, left, left):
@@ -316,7 +317,26 @@ def test_app_page():
     assert seen == ["Options", "Keyboard test", "Mouse test", "USB keyboard",
                     "Mouse test", "Keyboard test", "Options", "USB keyboard"]
     app._down(Down(Button("C", "TwentyTwentySix", SYSTEM["CONFIRM"])))
-    assert not usb.running
+    assert not usb.running and "C: switch on" in drawn(app).words
+    app.switch(True)
+    assert "On, plug something in" in drawn(app).words
+    app.error = "No USB: " * 10
+    drawn(app)
+
+
+def test_logo_colours():
+    app = start()
+    got = []
+    real, app_module.logo.draw = app_module.logo.draw, lambda ctx, *colours: got.append(colours)
+    drawn(app)
+    usb.unplug(2)
+    app.poll(10)
+    drawn(app)
+    app.switch(False)
+    drawn(app)
+    app_module.logo.draw = real
+    (k, m, _), (k2, m2, _), (k3, m3, crossed) = got
+    assert k == m == k2 and m2 != k and k3 == m3 and k3 not in (k, m2) and crossed is None
 
 
 UP, DOWN, C, F, LEFT, RIGHT = [Button(n, "TwentyTwentySix", SYSTEM[s]) for n, s in

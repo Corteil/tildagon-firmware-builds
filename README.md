@@ -113,7 +113,8 @@ only been compiled, never run on a badge.
 
 `apps/usb_keyboard/` is the app that goes with it. It sends the keys as the Keyboard
 Hexpansion does. Copy the folder to `/apps/usb_keyboard/`, open **USB keyboard** and press C.
-The badge's left and right buttons change the page:
+On the main page the keyboard and the mouse are each green when plugged in, amber while it waits for
+one, and grey when USB is off. The badge's left and right buttons change the page:
 
 - **Options**: C to change them, then up and down to pick, left and right to change, and C when done.
   They are saved: the layout (UK or US), Num Lock when a keyboard is plugged in, the mouse's speed,

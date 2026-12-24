@@ -13,7 +13,7 @@ from events.input import BUTTON_TYPES, Button, ButtonDownEvent, ButtonUpEvent
 from events.keyboard import KEYBOARD_BUTTONS
 from system.eventbus import eventbus
 
-from . import hid
+from . import hid, logo
 from .testing import KeyTest, MouseTest
 
 try:
@@ -135,10 +135,19 @@ class UsbKeyboardApp(App):
             self.test.draw(ctx, self.options["layout"])
         elif PAGES[self.page] == "options":
             self.draw_options(ctx)
+        elif not self.test:
+            self.draw_logo(ctx)
         for text, y, size, colour in self.lines():
             ctx.font_size = size
             ctx.rgb(*colour).move_to(0, y).text(text)
         ctx.restore()
+
+    def draw_logo(self, ctx):
+        """Green: plugged in. Amber: on, waiting for it. Grey: off."""
+        green, amber, grey, red = (0.0, 0.85, 0.3), (1.0, 0.75, 0.0), (0.5, 0.5, 0.55), (0.93, 0.14, 0.0)
+        colours = [green if any(isinstance(d, kind) for d in self.devices.values()) else amber
+                   for kind in (hid.Keyboard, hid.Mouse)] if self.on() else [grey, grey]
+        logo.draw(ctx, colours[0], colours[1], red if usbhost is None or self.error else None)
 
     def draw_options(self, ctx):
         """As the HDMI manager's settings are drawn and worked."""
@@ -179,26 +188,30 @@ class UsbKeyboardApp(App):
             elif not self.ready():
                 out.append(("Plug in a " + ("keyboard" if isinstance(self.test, KeyTest) else "mouse"), 0, 20, white))
             return out
-        out = [("USB keyboard", -82, 24, white)]
+        out = [("USB keyboard", -95, 18, (0.8, 0.85, 1.0))]
         if usbhost is None:
-            return out + [("Needs the badge firmware", -14, 17, red), ("with the usbhost module", 8, 17, red),
-                          ("F: leave", 88, 15, grey)]
-        out.append(("ON" if self.on() else "OFF", -50, 26, green if self.on() else grey))
+            return out + [("Needs the badge firmware", 8, 17, red), ("with the usbhost module", 30, 17, red),
+                          ("F: leave", 92, 14, grey)]
         if self.error:
             for i in range(0, min(len(self.error), 84), 28):
-                out.append((self.error[i:i + 28], -14 + i // 28 * 18, 15, red))
+                out.append((self.error[i:i + 28], 0 + i // 28 * 18, 15, red))
         elif self.on():
             keyboards = sum(1 for d in self.devices.values() if isinstance(d, hid.Keyboard))
             mice = len(self.devices) - keyboards
-            out.append(("%d keyboard%s, %d %s" % (keyboards, "" if keyboards == 1 else "s", mice,
-                                                   "mouse" if mice == 1 else "mice"), -20, 17, white))
-            out.append((self.last, 6, 20, green))
+            if self.devices:
+                words = "%d keyboard%s, %d %s" % (keyboards, "" if keyboards == 1 else "s", mice,
+                                                  "mouse" if mice == 1 else "mice")
+            else:
+                words = "On, plug something in"
+            out.append((words, 2, 17, white))
+            out.append((self.last, 28, 20, green))
         else:
-            out.append(("While on, the computer", -20, 16, grey))
-            out.append(("on the other port is cut off", 0, 16, grey))
-        out.append(("C: on/off", 54, 14, grey))
-        out.append(("Left/right: options, tests", 73, 14, grey))
-        out.append(("F: leave, it stays on", 92, 14, grey))
+            out.append(("USB is off", 0, 20, white))
+            out.append(("While on, the computer on", 21, 13, grey))
+            out.append(("the other port is cut off", 36, 13, grey))
+        out.append(("C: switch " + ("off" if self.on() else "on"), 58, 15, white))
+        out.append(("Left/right: options, tests", 76, 13, grey))
+        out.append(("F: leave, it stays on" if self.on() else "F: leave", 93, 13, grey))
         return out
 
     # ---- on and off ------------------------------------------------------
