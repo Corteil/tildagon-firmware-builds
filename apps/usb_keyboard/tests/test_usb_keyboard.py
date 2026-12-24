@@ -192,6 +192,15 @@ def test_locks_and_pad():
     assert typed(kb, keys(2, 4))[1] == "+A"
 
 
+def test_ctrl_takes_no_notice_of_caps_lock():
+    kb = hid.Keyboard()
+    typed(kb, keys(0, 0x39), keys(0))
+    for ctrl in (hid.LCTRL, hid.RCTRL):
+        assert typed(kb, keys(ctrl), keys(ctrl, 0x1D), keys(0)) == ["+LCTRL", "+Z", "-Z", "-LCTRL"]
+        assert typed(kb, keys(ctrl | 2), keys(ctrl | 2, 0x1D), keys(0))[2] == "+Z^"
+    assert typed(kb, keys(0, 0x1D), keys(0)) == ["+Z^", "-Z"]  # and without Ctrl, a capital
+
+
 def test_named_keys_and_modifiers():
     kb = hid.Keyboard()
     assert typed(kb, keys(1), keys(0x11), keys(0x10), keys(0)) == ["+LCTRL", "-LCTRL"]  # either Ctrl

@@ -77,6 +77,7 @@ class Keyboard:
             if bool(mods & mask) != bool(self.mods & mask):
                 out.append((name, bool(mods & mask), False))
         self.mods = mods
+        locks = self.locks & ~CAPS if mods & (LCTRL | RCTRL) else self.locks  # Ctrl+Z isn't Ctrl+Shift+Z
         for usage in keys:
             if usage in self.down:
                 continue
@@ -84,7 +85,7 @@ class Keyboard:
                 self.locks ^= LOCKS[usage]
                 self.down[usage] = None
                 continue
-            name, shift = key_name(usage, bool(mods & (LSHIFT | RSHIFT)), self.locks, self.layout)
+            name, shift = key_name(usage, bool(mods & (LSHIFT | RSHIFT)), locks, self.layout)
             self.down[usage] = name
             if name:
                 out.append((name, True, shift))
