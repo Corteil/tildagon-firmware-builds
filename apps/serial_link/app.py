@@ -11,7 +11,7 @@ from system.eventbus import eventbus
 from . import link
 
 SETTING = "serial_link_port"
-ROWS = ("Link", "Port", "At start-up", "Send a line")
+ROWS = ("Link", "Port", "At start-up", "Test")
 PAUSE, GAP = 500, 600  # ms: as the app opens, C is ignored until it has been up for PAUSE
 
 
@@ -115,12 +115,12 @@ class SerialLinkApp(App):
 
     def send(self):
         self.sent += 1
-        print("Serial link: hello %d, %d s after the start" % (self.sent, time.ticks_ms() // 1000))
-        self.said = "Sent %d" % self.sent if self.on else "Sent to USB only"
+        print("Serial link: test %d, %d s after the start" % (self.sent, time.ticks_ms() // 1000))
+        self.said = "Test %d sent" % self.sent if self.on else "Link is off: sent to USB only"
 
     def value(self, row):
         return {"Link": "on" if self.on else "off", "Port": str(self.port),
-                "At start-up": "on" if self.boot else "off", "Send a line": ""}[row]
+                "At start-up": "on" if self.boot else "off", "Test": ""}[row]
 
     def draw(self, ctx):
         ctx.save()

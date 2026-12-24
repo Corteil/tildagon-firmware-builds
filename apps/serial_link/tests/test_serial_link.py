@@ -137,6 +137,15 @@ def test_moving_it_and_back():
     assert link.port() is None
 
 
+def test_the_test_line():
+    restart()
+    a = fresh()
+    press(a, "UP", "CONFIRM")
+    assert a.said == "Link is off: sent to USB only"
+    press(a, "DOWN", "CONFIRM", "UP", "CONFIRM")
+    assert a.said == "Test 2 sent"
+
+
 def test_a_real_failure_is_told():
     restart()
     code[0] = -1
