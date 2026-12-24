@@ -27,7 +27,13 @@ try:
 except ImportError:
     MouseEvent = None
 
-LAYOUT = "usb_keyboard_layout"
+# (name, what the page calls it, choices, the first time); saved as usb_keyboard_<name>
+OPTIONS = (("layout", "Layout", hid.LAYOUTS, "UK"),
+           ("numlock", "Num Lock", ("off", "on"), "off"),
+           ("speed", "Mouse speed", ("50%", "75%", "100%", "150%", "200%", "300%"), "100%"),
+           ("hand", "Mouse hand", ("right", "left"), "right"),
+           ("wheel", "Wheel", ("normal", "reversed"), "normal"))
+PAGES = ("main", "options", "keyboard", "mouse")
 KEYBOARD, MOUSE = 1, 2
 TICK_MS = 10
 WHEEL_MS = 60  # a notch is a press this long, so apps that look once a frame see it
@@ -56,7 +62,13 @@ def press(which, down):
 class UsbKeyboardApp(App):
     def __init__(self):
         super().__init__()
-        self.layout = settings.get(LAYOUT) if settings.get(LAYOUT) in hid.LAYOUTS else hid.LAYOUTS[0]
+        self.options = {}
+        for name, _, choices, first in OPTIONS:
+            value = settings.get("usb_keyboard_" + name)
+            self.options[name] = value if value in choices else first
+        self.page = 0
+        self.editing = False
+        self.picked = 0  # the option being edited
         self.devices = {}  # id: Keyboard or Mouse
         self.changes = None
         self.lights = {}
@@ -65,6 +77,8 @@ class UsbKeyboardApp(App):
         self.notch = None  # the wheel button that is down
         self.notch_ms = 0
         self.move_ms = 0
+        self.part_x = self.part_y = 0  # hundredths of a step not sent yet, when the speed isn't 100%
+        self.held = 0  # the mouse buttons last sent
         self.last = ""
         self.error = ""
         self.test = None  # the KeyTest or MouseTest page, while it is shown
@@ -81,34 +95,65 @@ class UsbKeyboardApp(App):
         which = event.button
         if which.find_parent_in_group("Keyboard") or which.find_parent_in_group("Mouse"):
             return
-        if BUTTON_TYPES["CANCEL"] in which:
-            if self.test:
-                self.test = None
-            else:
-                self.minimise()
-        elif BUTTON_TYPES["UP"] in which or BUTTON_TYPES["DOWN"] in which:
+        name = None
+        for n in ("CANCEL", "CONFIRM", "LEFT", "RIGHT", "UP", "DOWN"):
+            if BUTTON_TYPES[n] in which:
+                name = n
+                break
+        step = {"LEFT": -1, "RIGHT": 1, "UP": -1, "DOWN": 1}.get(name)
+        if self.editing:
+            if name in ("CANCEL", "CONFIRM"):
+                self.editing = False
+            elif name in ("UP", "DOWN"):
+                self.picked = (self.picked + step) % len(OPTIONS)
+            elif step:
+                option, _, choices, _ = OPTIONS[self.picked]
+                self.set_option(option, choices[(choices.index(self.options[option]) + step) % len(choices)])
+        elif name == "CANCEL":
+            self.show_page(0)
+            self.minimise()
+        elif name in ("LEFT", "RIGHT"):
             if usbhost:
-                pages = (None, KeyTest, MouseTest)
-                at = pages.index(type(self.test) if self.test else None)
-                page = pages[(at + (1 if BUTTON_TYPES["DOWN"] in which else -1)) % len(pages)]
-                self.test = page() if page else None
-        elif BUTTON_TYPES["CONFIRM"] in which and self.test and self.on():
-            self.test.clear()
-        elif BUTTON_TYPES["CONFIRM"] in which:
-            self.switch(not self.on())
-        elif BUTTON_TYPES["LEFT"] in which or BUTTON_TYPES["RIGHT"] in which:
-            self.set_layout(hid.LAYOUTS[(hid.LAYOUTS.index(self.layout) + 1) % len(hid.LAYOUTS)])
+                self.show_page((self.page + step) % len(PAGES))
+        elif name == "CONFIRM":
+            if PAGES[self.page] == "options":
+                self.editing, self.picked = True, 0
+            elif self.test and self.on():
+                self.test.clear()
+            else:
+                self.switch(not self.on())
+
+    def show_page(self, n):
+        self.page = n
+        self.test = {"keyboard": KeyTest, "mouse": MouseTest}.get(PAGES[n], lambda: None)()
 
     def draw(self, ctx):
         ctx.save()
         ctx.rgb(0, 0, 0).rectangle(-120, -120, 240, 240).fill()
         ctx.text_align, ctx.text_baseline = ctx.CENTER, ctx.MIDDLE
         if self.test and self.ready():
-            self.test.draw(ctx, self.layout)
+            self.test.draw(ctx, self.options["layout"])
+        elif PAGES[self.page] == "options":
+            self.draw_options(ctx)
         for text, y, size, colour in self.lines():
             ctx.font_size = size
             ctx.rgb(*colour).move_to(0, y).text(text)
         ctx.restore()
+
+    def draw_options(self, ctx):
+        """As the HDMI manager's settings are drawn and worked."""
+        y = -52
+        for n, (name, label, _, _) in enumerate(OPTIONS):
+            picked = self.editing and n == self.picked
+            if picked:
+                ctx.rgb(0.16, 0.26, 0.42).rectangle(-94, y - 11, 188, 22).fill()
+            ctx.font_size = 16
+            ctx.text_align = ctx.LEFT
+            ctx.rgb(0.65, 0.8, 1.0).move_to(-86, y).text(label)
+            ctx.text_align = ctx.RIGHT
+            ctx.rgb(*((1.0, 0.95, 0.4) if picked else (0.92, 0.92, 0.92))).move_to(86, y).text(self.options[name])
+            y += 24
+        ctx.text_align = ctx.CENTER
 
     def ready(self):
         """Is there something for the test page to test?"""
@@ -117,10 +162,17 @@ class UsbKeyboardApp(App):
 
     def lines(self):
         white, grey, green, red = (1, 1, 1), (0.6, 0.6, 0.6), (0.3, 1, 0.4), (1, 0.4, 0.3)
+        if PAGES[self.page] == "options":
+            out = [("Options", -84, 20, white)]
+            if self.editing:
+                return out + [("Up/down: pick", 68, 14, grey), ("Left/right: change", 84, 14, grey),
+                              ("C: done", 100, 14, grey)]
+            return out + [("C: change them", 74, 14, grey), ("Left/right: pages", 92, 14, grey)]
         if self.test:
-            out = [(self.test.title, -99, 13, grey), ("C: clear  F: back", 101, 12, grey)]
+            out = [(self.test.title, -99, 13, grey)]
+            if self.ready():
+                out.append(("C: clear", 101, 12, grey))
             if not self.on():
-                out[1] = ("F: back", 101, 12, grey)
                 out += [("USB is off", -10, 22, white), ("C: switch it on", 16, 17, grey)]
                 if self.error:
                     out.append((self.error[:28], 42, 15, red))
@@ -144,9 +196,8 @@ class UsbKeyboardApp(App):
         else:
             out.append(("While on, the computer", -20, 16, grey))
             out.append(("on the other port is cut off", 0, 16, grey))
-        out.append(("Layout: " + self.layout, 32, 18, white))
-        out.append(("C: on/off  Left/right: layout", 56, 14, grey))
-        out.append(("Up/down: test pages", 74, 14, grey))
+        out.append(("C: on/off", 54, 14, grey))
+        out.append(("Left/right: options, tests", 73, 14, grey))
         out.append(("F: leave, it stays on", 92, 14, grey))
         return out
 
@@ -169,12 +220,16 @@ class UsbKeyboardApp(App):
         except OSError as e:
             self.error = str(e)
 
-    def set_layout(self, layout):
-        self.layout = layout
-        for device in self.devices.values():
+    def set_option(self, name, value):
+        self.options[name] = value
+        for i, device in self.devices.items():
             if isinstance(device, hid.Keyboard):
-                device.layout = layout
-        settings.set(LAYOUT, layout)
+                if name == "layout":
+                    device.layout = value
+                elif name == "numlock":
+                    device.locks = device.locks & ~hid.NUM | (hid.NUM if value == "on" else 0)
+                    self.light(i, device)
+        settings.set("usb_keyboard_" + name, value)
         settings.save()
 
     # ---- all the time ----------------------------------------------------
@@ -225,9 +280,13 @@ class UsbKeyboardApp(App):
             self.forget(i)
         for i, d in found.items():
             if i not in self.devices:
-                self.devices[i] = hid.Keyboard(self.layout) if d[1] == KEYBOARD else hid.Mouse(d[4])
                 if d[1] == KEYBOARD:
-                    self.light(i, self.devices[i])
+                    device = self.devices[i] = hid.Keyboard(self.options["layout"])
+                    if self.options["numlock"] == "on":
+                        device.locks = hid.NUM
+                    self.light(i, device)
+                else:
+                    self.devices[i] = hid.Mouse(d[4])
 
     def forget(self, i):
         device = self.devices.pop(i)
@@ -265,20 +324,28 @@ class UsbKeyboardApp(App):
 
     def moved(self, mouse):
         dx, dy, wheel = mouse.take()
-        if MouseEvent:  # before a click, so that it lands where the mouse went
-            eventbus.emit(MouseEvent(dx, dy, wheel, mouse.buttons))
+        speed = int(self.options["speed"][:-1])
+        dx, self.part_x = divmod(dx * speed + self.part_x, 100)
+        dy, self.part_y = divmod(dy * speed + self.part_y, 100)
+        if self.options["wheel"] == "reversed":
+            wheel = -wheel
+        buttons = 0
+        for d in self.devices.values():
+            buttons |= d.buttons if isinstance(d, hid.Mouse) else 0
+        if self.options["hand"] == "left":
+            buttons = buttons & 4 | (buttons & 1) << 1 | (buttons & 2) >> 1
+        if MouseEvent and (dx or dy or wheel or buttons != self.held):  # before a click: it lands where the mouse went
+            eventbus.emit(MouseEvent(dx, dy, wheel, buttons))
+        self.held = buttons
         if isinstance(self.test, MouseTest):
-            buttons = 0
-            for d in self.devices.values():
-                buttons |= d.buttons if isinstance(d, hid.Mouse) else 0
             self.test.moved(dx, dy, wheel, buttons, time.ticks_ms())
         for mask, which in CLICKS:
-            down = any(isinstance(d, hid.Mouse) and d.buttons & mask for d in self.devices.values())
+            down = bool(buttons & mask)
             if down != self.clicked.get(mask, False):
                 self.clicked[mask] = down
                 press(which, down)
         self.notches = max(-MAX_NOTCHES, min(MAX_NOTCHES, self.notches + wheel))
-        self.last = "Mouse %d" % mouse.buttons if mouse.buttons else "Mouse"
+        self.last = "Mouse %d" % buttons if buttons else "Mouse"
 
     def turn(self, ms):
         """The wheel, a notch at a time: a press, then as long let go."""

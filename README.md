@@ -113,13 +113,17 @@ only been compiled, never run on a badge.
 
 `apps/usb_keyboard/` is the app that goes with it. It sends the keys as the Keyboard
 Hexpansion does. Copy the folder to `/apps/usb_keyboard/`, open **USB keyboard** and press C.
-The badge's up and down buttons go to two test pages, C clears them and F goes back:
+The badge's left and right buttons change the page:
 
+- **Options**: C to change them, then up and down to pick, left and right to change, and C when done.
+  They are saved: the layout (UK or US), Num Lock when a keyboard is plugged in, the mouse's speed,
+  which hand it is for, and which way the wheel goes. With Num Lock on, the Raspberry Pi keyboard's
+  letters on the right type numbers.
 - **Keyboard test**: a drawing of the keys. Yellow is down, green has been pressed. It names the last
-  key as it would be typed, with its USB number, and counts the most keys down at once. Left and right
-  change the layout. Keys that aren't in the drawing still show their number.
+  key as it would be typed, with its USB number, and counts the most keys down at once.
+  C clears it. Keys that aren't in the drawing still show their number.
 - **Mouse test**: the buttons, a pointer, marks where it was clicked, the total movement and wheel
-  turns, and the time between two left clicks.
+  turns, and the time between two left clicks. It shows what apps get, so after the options.
 
 Tests: `python3 apps/usb_keyboard/tests/test_usb_keyboard.py`.
 

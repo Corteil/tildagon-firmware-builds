@@ -136,7 +136,7 @@ module("system.eventbus", eventbus=bus)
 module("usbhost", active=usb.active, start=usb.start, stop=usb.stop, hid_changes=usb.hid_changes,
        hid_devices=usb.hid_devices, hid_read=usb.hid_read, hid_leds=usb.hid_leds)
 module("app", App=App)
-from usb_keyboard.app import UsbKeyboardApp
+from usb_keyboard.app import OPTIONS as options_list, UsbKeyboardApp
 from usb_keyboard import testing
 
 # A common wheel mouse: 3 buttons and padding, then X, Y and the wheel, a byte each
@@ -306,24 +306,35 @@ def test_app_page():
     app._down(Down(KEYS["ENTER"]))
     app._down(Down(Button("CLICK", "Mouse", SYSTEM["CONFIRM"])))
     assert usb.running
-    app._down(Down(Button("RIGHT", "Joystick", SYSTEM["RIGHT"])))
-    assert app.layout == "US" and store["usb_keyboard_layout"] == "US" and app.devices[1].layout == "US"
-    app._down(Down(Button("LEFT", "Joystick", SYSTEM["LEFT"])))
-    assert app.layout == "UK"
-    assert all(len(text) * size * 0.5 < 235 for text, y, size, c in app.lines())
+    drawn(app)
+    left, right = [Button(n, "Joystick", SYSTEM[n]) for n in ("LEFT", "RIGHT")]
+    seen = []
+    for which in (right, right, right, right, left, left, left, left):
+        app._down(Down(which))
+        seen.append(app.lines()[0][0])
+        drawn(app)
+    assert seen == ["Options", "Keyboard test", "Mouse test", "USB keyboard",
+                    "Mouse test", "Keyboard test", "Options", "USB keyboard"]
     app._down(Down(Button("C", "TwentyTwentySix", SYSTEM["CONFIRM"])))
     assert not usb.running
 
 
-UP, DOWN, C, F = [Button(n, "TwentyTwentySix", SYSTEM[s]) for n, s in
-                  (("A", "UP"), ("D", "DOWN"), ("C", "CONFIRM"), ("F", "CANCEL"))]
+UP, DOWN, C, F, LEFT, RIGHT = [Button(n, "TwentyTwentySix", SYSTEM[s]) for n, s in
+                               (("A", "UP"), ("D", "DOWN"), ("C", "CONFIRM"), ("F", "CANCEL"), ("E", "LEFT"),
+                                ("B", "RIGHT"))]
+
+
+def push(app, *buttons):
+    for which in buttons:
+        app._down(Down(which))
 
 
 class Ctx:
     """Keeps the words, and the boxes as (colour, x, y, width, height)."""
-    CENTER, MIDDLE = "center", "middle"
+    CENTER, MIDDLE, LEFT, RIGHT = "center", "middle", "left", "right"
 
     def __init__(self):
+        self.x = 0
         self.words, self.boxes, self.colour, self.y = [], [], None, 0
 
     def rgb(self, *colour):
@@ -331,11 +342,12 @@ class Ctx:
         return self
 
     def move_to(self, x, y):
-        self.y = y
+        self.x, self.y = x, y
         return self
 
     def text(self, words):
-        assert (len(words) * self.font_size * 0.25) ** 2 + self.y ** 2 < 120 ** 2, words
+        wide = len(words) * self.font_size * 0.25 if self.text_align == self.CENTER else abs(self.x)
+        assert wide ** 2 + self.y ** 2 < 120 ** 2, words
         self.words.append(words)
         return self
 
@@ -374,7 +386,7 @@ def test_keys_are_all_on_the_page():
 
 def test_keyboard_page():
     app = start()
-    app._down(Down(DOWN))
+    push(app, RIGHT, RIGHT)
     assert isinstance(app.test, testing.KeyTest) and "Press the keys" in drawn(app).words
     bus.take()
     usb.waiting = [(1, keys(0, 4))]
@@ -397,21 +409,21 @@ def test_keyboard_page():
     for which in (KEYS["ENTER"], Button("ESCAPE", "Keyboard", SYSTEM["CANCEL"]), Button("UP", "Keyboard", SYSTEM["UP"])):
         app._down(Down(which))
         assert isinstance(app.test, testing.KeyTest) and app.test.tried  # those are being tried
-    app._down(Down(Button("RIGHT", "Joystick", SYSTEM["RIGHT"])))
-    assert app.layout == "US" and coloured(app, testing.DOWN) == 1
-    app._down(Down(Button("RIGHT", "Joystick", SYSTEM["RIGHT"])))
+    app.set_option("layout", "US")
+    assert coloured(app, testing.DOWN) == 1
+    app.set_option("layout", "UK")
     usb.unplug(1)
     app.poll(10)
     assert app.test.held() == 0 and "Plug in a keyboard" in drawn(app).words
     app._down(Down(C))
     assert usb.running and not app.test.tried
-    app._down(Down(F))
-    assert app.test is None and usb.running
+    push(app, F)
+    assert app.test is None and app.page == 0 and usb.running
 
 
 def test_mouse_page():
     app = start()
-    app._down(Down(UP))
+    push(app, LEFT)
     page = app.test
     assert isinstance(page, testing.MouseTest)
     usb.waiting = [(2, bytes([0, 20, 0xF6, 1]))]
@@ -432,14 +444,79 @@ def test_mouse_page():
     assert (page.far_x, page.x) == (3020, 170)
     app._down(Down(C))
     assert usb.running and (page.far_x, page.tried, page.marks) == (0, 0, [])
-    app._down(Down(DOWN))
+    push(app, RIGHT)
     assert app.test is None
+
+
+def test_options():
+    store.clear()
+    app = start()
+    push(app, RIGHT, UP, DOWN)
+    assert "Options" in drawn(app).words and not app.editing
+    push(app, C)
+    assert app.editing and usb.running
+    push(app, RIGHT)
+    assert app.options["layout"] == "US" == store["usb_keyboard_layout"] == app.devices[1].layout
+    push(app, LEFT, DOWN, RIGHT)  # Num Lock
+    assert app.options["layout"] == "UK" and app.devices[1].locks == hid.NUM and usb.leds[-1] == (1, hid.NUM)
+    app.devices[1].locks |= hid.CAPS
+    push(app, RIGHT)
+    assert app.devices[1].locks == hid.CAPS
+    push(app, UP, UP)
+    assert app.picked == 4 and "normal" in drawn(app).words
+    push(app, RIGHT, F)
+    assert not app.editing and app.page == 1  # F only ends the editing
+    push(app, C, DOWN, RIGHT, C, LEFT)
+    assert app.page == 0
+    app = UsbKeyboardApp()  # saved
+    assert (app.options["wheel"], app.options["numlock"]) == ("reversed", "on")
+    app.look()
+    assert app.devices[1].locks == hid.NUM
+    for name, label, choices, first in options_list:
+        assert first in choices
+        for choice in choices:
+            app.options[name] = choice
+            app.page = 1
+            drawn(app)
+    store["usb_keyboard_speed"] = "fast"  # nonsense saved
+    assert UsbKeyboardApp().options["speed"] == "100%"
+    store.clear()
+
+
+def test_mouse_options():
+    store.clear()
+    app = start()
+    bus.take()
+
+    def send(*reports):
+        app.move_ms = 0
+        usb.waiting = [(2, bytes(r)) for r in reports]
+        app.poll(10)
+        return bus.take()
+    app.set_option("hand", "left")
+    assert send([1, 0, 0, 0], [0, 0, 0, 0]) == [(0, 0, 0, 2), "+RCLICK", (0, 0, 0, 0), "-RCLICK"]
+    assert send([2, 0, 0, 0], [6, 0, 0, 0], [0, 0, 0, 0])[:2] == [(0, 0, 0, 1), "+CLICK"]
+    app.set_option("wheel", "reversed")
+    assert send([0, 0, 0, 1])[0] == (0, 0, -1, 0)
+    for _ in range(20):
+        app.poll(10)
+    bus.take()
+    for speed, want in (("50%", 50), ("75%", 75), ("300%", 300)):
+        app.set_option("speed", speed)
+        for one in (1, 0xFF):  # one step at a time: none are lost, either way
+            app.part_x = app.part_y = 0
+            got = sum(e[0] for _ in range(100) for e in send([0, one, 0, 0]))
+            assert got == (want if one == 1 else -want), (speed, got)
+    app.set_option("speed", "50%")
+    app.part_x = 0
+    assert send([0, 1, 0, 0]) == []  # nothing to say yet
+    store.clear()
 
 
 def test_pages_with_usb_off():
     app = start()
     app.switch(False)
-    app._down(Down(DOWN))
+    push(app, RIGHT, RIGHT)
     assert "USB is off" in drawn(app).words
     app._down(Down(C))
     assert usb.running and isinstance(app.test, testing.KeyTest)
