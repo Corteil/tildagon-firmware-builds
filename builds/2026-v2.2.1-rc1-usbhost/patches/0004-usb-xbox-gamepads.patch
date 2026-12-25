@@ -1,0 +1,386 @@
+diff --git a/drivers/tildagon_usb/tildagon_usbhost.c b/drivers/tildagon_usb/tildagon_usbhost.c
+index f2d55b8..59d9b87 100644
+--- a/drivers/tildagon_usb/tildagon_usbhost.c
++++ b/drivers/tildagon_usb/tildagon_usbhost.c
+@@ -14,7 +14,8 @@
+ // ESP32 board; and keyboards and mice (HID, boot interfaces), up to MAX_HID of
+ // them. Either can be behind a hub (CONFIG_USB_HOST_HUBS_SUPPORTED). The S3 has 8
+ // USB channels: a hub takes 2, each device 1 and each keyboard or mouse 1 more, so
+-// other HID interfaces (media keys) are left alone.
++// other HID interfaces (media keys) are left alone. Also gamepads that speak the Xbox 360
++// protocol (up to MAX_PADS; 2 more channels each), which is not HID.
+ //
+ //   import usbhost
+ //   usbhost.start()
+@@ -25,10 +26,12 @@
+ //   usbhost.any()                # bytes waiting
+ //   usbhost.hid_changes()        # goes up when a keyboard or mouse comes or goes
+ //   usbhost.hid_devices()        # [(id, kind, vid, pid, report descriptor), ...]
+-//                                # kind 1 = keyboard, 2 = mouse
++//                                # kind 1 = keyboard, 2 = mouse, 3 = Xbox 360 type
++//                                # gamepad (its descriptor is empty)
+ //   usbhost.hid_read()           # (id, report) or None. A keyboard's report is the
+ //                                # 8-byte boot report; a mouse's is as its
+-//                                # descriptor says
++//                                # descriptor says; a gamepad's is 20 bytes: 0, 20,
++//                                # buttons (2), triggers (2), sticks (4 x int16)
+ //   usbhost.hid_leds(id, bits)   # keyboard lights: 1 num, 2 caps, 4 scroll lock
+ //   usbhost.stop()
+ 
+@@ -59,6 +62,8 @@
+ #define USB_SEL_PIN       5           // ... P0_5: low = J7 (device), high = J8 (host)
+ #define RX_BUF_SIZE       4096
+ #define TASK_CORE         0
++#define PAD_SUBCLASS      0x5D        // with a vendor class: the Xbox 360 protocol
++#define PAD_PROTOCOL      0x01        // its gamepad interface (others: headset, security)
+ 
+ static volatile bool running = false;
+ static volatile bool lib_exit = false;
+@@ -88,6 +93,7 @@ static portMUX_TYPE serial_mux = portMUX_INITIALIZER_UNLOCKED;
+ #define MAX_HID     4
+ #define HID_REPORTS 32                // reports kept for Python; the oldest goes first
+ #define HID_BYTES   64                // the longest report at full speed
++#define KIND_PAD    3                 // an Xbox 360 type gamepad: its handle is its pad_t
+ typedef struct {
+     uint8_t len;
+     uint8_t data[HID_BYTES];
+@@ -95,7 +101,7 @@ typedef struct {
+ typedef struct {
+     hid_host_device_handle_t handle;  // NULL: the slot is free
+     int id;                           // never used twice, so Python can't mix two up
+-    uint8_t kind;                     // HID_PROTOCOL_KEYBOARD or _MOUSE
++    uint8_t kind;                     // HID_PROTOCOL_KEYBOARD or _MOUSE, or KIND_PAD
+     bool ready;                       // set up: Python may see it
+     bool failed;                      // a transfer failed: the open task restarts it
+     int16_t leds;                     // lights to set, or -1
+@@ -159,16 +165,19 @@ static void new_dev_cb(usb_device_handle_t usb_dev) {
+         return;
+     }
+     int cdc = -1, vendor = -1, offset = 0;
++    bool pad = false;
+     const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
+     while ((d = usb_parse_next_descriptor_of_type(d, cfg->wTotalLength, USB_B_DESCRIPTOR_TYPE_INTERFACE, &offset)) != NULL) {
+         const usb_intf_desc_t *itf = (const usb_intf_desc_t *)d;
+         if (itf->bInterfaceClass == USB_CLASS_COMM && cdc < 0) {
+             cdc = itf->bInterfaceNumber;
++        } else if (itf->bInterfaceClass == USB_CLASS_VENDOR_SPEC && itf->bInterfaceSubClass == PAD_SUBCLASS) {
++            pad = true;               // a gamepad: the pad task's
+         } else if (itf->bInterfaceClass == USB_CLASS_VENDOR_SPEC && vendor < 0) {
+             vendor = itf->bInterfaceNumber;
+         }
+     }
+-    int itf = cdc >= 0 ? cdc : vendor;
++    int itf = cdc >= 0 ? cdc : pad ? -1 : vendor;
+     if (itf < 0) {
+         return;
+     }
+@@ -333,7 +342,7 @@ static void hid_work(void) {
+     }
+     for (int i = 0; i < MAX_HID && running; i++) {
+         xSemaphoreTake(hid_lock, portMAX_DELAY);
+-        h = hids[i].ready ? hids[i].handle : NULL;
++        h = hids[i].ready && hids[i].kind != KIND_PAD ? hids[i].handle : NULL;
+         bool failed = hids[i].failed;
+         int leds = hids[i].leds;
+         hids[i].failed = false;
+@@ -361,6 +370,261 @@ static void hid_work(void) {
+     }
+ }
+ 
++// ---- Xbox 360 type gamepads ----
++//
++// A USB host client of its own. Everything here runs in the pad task: the callbacks are
++// called from its usb_host_client_handle_events().
++
++#define MAX_PADS 2
++typedef struct {
++    usb_device_handle_t dev;          // NULL: free
++    uint8_t itf, ep_in, ep_out;       // ep_out 0: none
++    uint8_t busy;                     // transfers under way
++    bool closing, failed;
++    usb_transfer_t *in, *out, *ctrl;
++} pad_t;
++static pad_t pads[MAX_PADS];
++static usb_host_client_handle_t pad_client = NULL;
++static TaskHandle_t pad_task = NULL;
++static SemaphoreHandle_t pad_done = NULL;
++static volatile bool pad_exit = false;
++
++static void pad_in_cb(usb_transfer_t *t) {
++    pad_t *p = t->context;
++    p->busy--;
++    if (t->status == USB_TRANSFER_STATUS_COMPLETED) {
++        // Other messages (lights, rumble state) are shorter or have another first byte.
++        if (t->actual_num_bytes >= 20 && t->data_buffer[0] == 0 && t->data_buffer[1] == 20) {
++            xSemaphoreTake(hid_lock, portMAX_DELAY);
++            hid_slot_t *s = hid_find((hid_host_device_handle_t)p);
++            if (s && s->ring) {
++                if (s->count == HID_REPORTS) {    // every report is the whole pad: drop the oldest
++                    s->head = (s->head + 1) % HID_REPORTS;
++                    s->count--;
++                }
++                hid_report_t *r = &s->ring[(s->head + s->count) % HID_REPORTS];
++                memcpy(r->data, t->data_buffer, 20);
++                r->len = 20;
++                s->count++;
++            }
++            xSemaphoreGive(hid_lock);
++        }
++        if (!p->closing) {
++            if (usb_host_transfer_submit(t) == ESP_OK) {
++                p->busy++;
++            } else {
++                p->failed = true;
++            }
++        }
++    } else if (t->status != USB_TRANSFER_STATUS_NO_DEVICE && t->status != USB_TRANSFER_STATUS_CANCELED) {
++        p->failed = true;             // the pad task starts it again
++    }
++}
++
++// The start-up messages: whether the pad took them doesn't matter.
++static void pad_sent_cb(usb_transfer_t *t) {
++    ((pad_t *)t->context)->busy--;
++}
++
++static void pad_free(pad_t *p) {
++    usb_host_transfer_free(p->in);    // (NULL is fine)
++    usb_host_transfer_free(p->out);
++    usb_host_transfer_free(p->ctrl);
++    usb_host_device_close(pad_client, p->dev);
++    memset(p, 0, sizeof(*p));
++}
++
++// A new USB device: is it one of these gamepads?
++static void pad_look(uint8_t addr) {
++    pad_t *p = NULL;
++    for (int i = 0; i < MAX_PADS && !p; i++) {
++        p = pads[i].dev ? NULL : &pads[i];
++    }
++    usb_device_handle_t dev;
++    if (!p || pad_exit || usb_host_device_open(pad_client, addr, &dev) != ESP_OK) {
++        return;
++    }
++    const usb_config_desc_t *cfg = NULL;
++    const usb_device_desc_t *desc = NULL;
++    uint16_t in_size = 0;
++    bool ours = false;
++    uint8_t itf = 0, ep_in = 0, ep_out = 0;
++    if (usb_host_get_active_config_descriptor(dev, &cfg) == ESP_OK && cfg &&
++        usb_host_get_device_descriptor(dev, &desc) == ESP_OK && desc) {
++        int offset = 0;
++        const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
++        while ((d = usb_parse_next_descriptor(d, cfg->wTotalLength, &offset)) != NULL) {
++            if (d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
++                if (ep_in) {
++                    break;            // that was it, whole
++                }
++                const usb_intf_desc_t *i = (const usb_intf_desc_t *)d;
++                ours = i->bInterfaceClass == USB_CLASS_VENDOR_SPEC && i->bInterfaceSubClass == PAD_SUBCLASS &&
++                    i->bInterfaceProtocol == PAD_PROTOCOL && i->bAlternateSetting == 0;
++                itf = i->bInterfaceNumber;
++            } else if (ours && d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT) {
++                const usb_ep_desc_t *e = (const usb_ep_desc_t *)d;
++                if (USB_EP_DESC_GET_XFERTYPE(e) != USB_TRANSFER_TYPE_INTR) {
++                    continue;
++                }
++                if (USB_EP_DESC_GET_EP_DIR(e)) {
++                    ep_in = e->bEndpointAddress;
++                    in_size = USB_EP_DESC_GET_MPS(e);
++                } else {
++                    ep_out = e->bEndpointAddress;
++                }
++            }
++        }
++    }
++    if (!ep_in || in_size < 20 || in_size > 64) {
++        usb_host_device_close(pad_client, dev);
++        return;
++    }
++    p->dev = dev;
++    p->itf = itf;
++    p->ep_in = ep_in;
++    p->ep_out = ep_out;
++    hid_report_t *ring = heap_caps_malloc(sizeof(hid_report_t) * HID_REPORTS, MALLOC_CAP_DEFAULT);
++    if (!ring || usb_host_transfer_alloc(in_size, 0, &p->in) != ESP_OK ||
++        usb_host_transfer_alloc(8, 0, &p->out) != ESP_OK ||
++        usb_host_transfer_alloc(sizeof(usb_setup_packet_t) + 64, 0, &p->ctrl) != ESP_OK ||
++        usb_host_interface_claim(pad_client, dev, itf, 0) != ESP_OK) {
++        ESP_LOGW(TAG, "gamepad: could not be set up");
++        free(ring);
++        pad_free(p);
++        return;
++    }
++    xSemaphoreTake(hid_lock, portMAX_DELAY);
++    hid_slot_t *s = hid_find(NULL);
++    if (s) {
++        memset(s, 0, sizeof(*s));
++        s->handle = (hid_host_device_handle_t)p;
++        s->id = ++hid_next_id;
++        s->kind = KIND_PAD;
++        s->leds = -1;
++        s->ring = ring;
++        s->vid = desc->idVendor;
++        s->pid = desc->idProduct;
++        s->ready = true;
++        hid_changed++;
++    }
++    xSemaphoreGive(hid_lock);
++    if (!s) {
++        free(ring);
++        p->closing = true;            // no room: the pad task lets it go
++        return;
++    }
++    p->in->device_handle = dev;
++    p->in->bEndpointAddress = ep_in;
++    p->in->callback = pad_in_cb;
++    p->in->context = p;
++    p->in->num_bytes = in_size;
++    if (usb_host_transfer_submit(p->in) == ESP_OK) {
++        p->busy++;
++    } else {
++        p->failed = true;
++    }
++    // Some makers' pads only start after this request (as Linux's xpad driver sends)...
++    usb_setup_packet_t *q = (usb_setup_packet_t *)p->ctrl->data_buffer;
++    q->bmRequestType = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_VENDOR | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
++    q->bRequest = 1;
++    q->wValue = 0x100;
++    q->wIndex = 0;
++    q->wLength = 20;
++    p->ctrl->device_handle = dev;
++    p->ctrl->bEndpointAddress = 0;
++    p->ctrl->callback = pad_sent_cb;
++    p->ctrl->context = p;
++    p->ctrl->num_bytes = sizeof(usb_setup_packet_t) + 20;
++    if (usb_host_transfer_submit_control(pad_client, p->ctrl) == ESP_OK) {
++        p->busy++;
++    }
++    // ... and this lights player 1's light, which blinks until then.
++    if (ep_out) {
++        memcpy(p->out->data_buffer, "\x01\x03\x06", 3);
++        p->out->device_handle = dev;
++        p->out->bEndpointAddress = ep_out;
++        p->out->callback = pad_sent_cb;
++        p->out->context = p;
++        p->out->num_bytes = 3;
++        if (usb_host_transfer_submit(p->out) == ESP_OK) {
++            p->busy++;
++        }
++    }
++}
++
++static void pad_event_cb(const usb_host_client_event_msg_t *ev, void *arg) {
++    if (ev->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
++        pad_look(ev->new_dev.address);
++    } else if (ev->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
++        for (int i = 0; i < MAX_PADS; i++) {
++            if (pads[i].dev == ev->dev_gone.dev_hdl) {
++                pads[i].closing = true;
++            }
++        }
++    }
++}
++
++// Stop its transfers, then let it go once they have all come back.
++static void pad_close(pad_t *p) {
++    hid_forget((hid_host_device_handle_t)p);
++    const uint8_t eps[2] = { p->ep_in, p->ep_out };
++    for (int i = 0; i < 2; i++) {
++        if (eps[i]) {                 // these fail harmlessly if the device has gone
++            usb_host_endpoint_halt(p->dev, eps[i]);
++            usb_host_endpoint_flush(p->dev, eps[i]);
++            usb_host_endpoint_clear(p->dev, eps[i]);
++        }
++    }
++    if (!p->busy && usb_host_interface_release(pad_client, p->dev, p->itf) == ESP_OK) {
++        pad_free(p);
++    }
++}
++
++static void pad_task_fn(void *arg) {
++    const usb_host_client_config_t cfg = {
++        .is_synchronous = false,
++        .max_num_event_msg = 8,
++        .async = { .client_event_callback = pad_event_cb, .callback_arg = NULL },
++    };
++    if (usb_host_client_register(&cfg, &pad_client) == ESP_OK) {
++        for (int left = 60; left > 0;) {
++            usb_host_client_handle_events(pad_client, pdMS_TO_TICKS(50));
++            bool any = false;
++            for (int i = 0; i < MAX_PADS; i++) {
++                pad_t *p = &pads[i];
++                if (p->dev && pad_exit) {
++                    p->closing = true;
++                }
++                if (p->dev && p->closing) {
++                    pad_close(p);
++                } else if (p->dev && p->failed) {
++                    vTaskDelay(pdMS_TO_TICKS(50));
++                    usb_host_endpoint_halt(p->dev, p->ep_in);
++                    usb_host_endpoint_flush(p->dev, p->ep_in);
++                    usb_host_endpoint_clear(p->dev, p->ep_in);
++                    if (usb_host_transfer_submit(p->in) == ESP_OK) {
++                        p->busy++;
++                        p->failed = false;
++                    }
++                }
++                any = any || p->dev;
++            }
++            if (pad_exit) {
++                left--;
++                if (!any && usb_host_client_deregister(pad_client) == ESP_OK) {
++                    break;
++                }
++            }
++        }
++        pad_client = NULL;
++    } else {
++        ESP_LOGW(TAG, "no gamepads: client not registered");
++    }
++    xSemaphoreGive(pad_done);
++    vTaskDelete(NULL);
++}
++
+ // Opens the first serial device that appears, closes it when it goes, and opens
+ // the next; and does the keyboards' and mice's set-up. None of that may run in the
+ // drivers' callbacks, so it lives here.
+@@ -434,6 +698,7 @@ static mp_obj_t usbhost_start(void) {
+     if (!lib_done) {
+         lib_done = xSemaphoreCreateBinary();
+         open_done = xSemaphoreCreateBinary();
++        pad_done = xSemaphoreCreateBinary();
+         dev_lock = xSemaphoreCreateMutex();
+         rx_stream = xStreamBufferCreate(RX_BUF_SIZE, 1);
+         hid_lock = xSemaphoreCreateMutex();
+@@ -443,6 +708,7 @@ static mp_obj_t usbhost_start(void) {
+     xQueueReset(hid_new);
+     xSemaphoreTake(lib_done, 0);      // left over, if a stop() gave up waiting
+     xSemaphoreTake(open_done, 0);
++    xSemaphoreTake(pad_done, 0);
+ 
+     // 1. Stop being a USB device: the PC sees the badge unplug.
+     if (tusb_inited()) {
+@@ -469,6 +735,10 @@ static mp_obj_t usbhost_start(void) {
+     lib_exit = false;
+     xTaskCreatePinnedToCore(usb_lib_task_fn, "usbh_lib", 4096, NULL, 10, &lib_task, TASK_CORE);
+ 
++    pad_exit = false;
++    memset(pads, 0, sizeof(pads));
++    xTaskCreatePinnedToCore(pad_task_fn, "usbh_pad", 4096, NULL, 10, &pad_task, TASK_CORE);
++
+     const cdc_acm_host_driver_config_t drv_cfg = {
+         .driver_task_stack_size = 4096,
+         .driver_task_priority = 10,
+@@ -517,6 +787,11 @@ static mp_obj_t usbhost_stop(void) {
+         vTaskDelay(pdMS_TO_TICKS(50));
+     }
+     cdc_acm_host_uninstall();
++    pad_exit = true;
++    if (pad_task) {
++        xSemaphoreTake(pad_done, pdMS_TO_TICKS(5000));
++        pad_task = NULL;
++    }
+     lib_exit = true;
+     if (lib_task) {
+         xSemaphoreTake(lib_done, pdMS_TO_TICKS(3000));
