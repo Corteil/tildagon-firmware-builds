@@ -696,6 +696,23 @@ def test_switched_off_by_another_app():
     assert bus.take() == ["-A"] and not app.devices
 
 
+def test_another_apps_usb_is_left_alone():
+    usb.__init__()
+    app = UsbKeyboardApp()
+    usb.running = True      # a game with its gamepad
+    usb.plug(3, 3, 1, 1, b"")
+    assert not app.on()
+    app.switch(True)
+    assert app.error and not app.on() and usb.running
+
+
+def test_a_gamepad_is_not_a_mouse():
+    app = start()
+    usb.plug(3, 3, 1, 1, b"")
+    app.poll(10)
+    assert 3 not in app.devices
+
+
 def test_a_look_that_fails_is_tried_again():
     app = start()
     usb.plug(3, 1, 1, 1, b"")

@@ -84,6 +84,7 @@ class UsbKeyboardApp(App):
         self.last = ""
         self.error = ""
         self.test = None  # the KeyTest or MouseTest page, while it is shown
+        self.ours = False  # this app switched USB on
         self.stuck = False  # the USB host wouldn't stop: starting it again would crash the badge
         self.held_down = {}  # C and F while down: when the badge last sent it. It repeats a held button
         self.updated = self.paused = time.ticks_add(time.ticks_ms(), -2 * GAP)
@@ -247,20 +248,24 @@ class UsbKeyboardApp(App):
     # ---- on and off ------------------------------------------------------
 
     def on(self):
-        return usbhost is not None and usbhost.active()
+        """Did this app switch it on? If another did, what arrives is that app's to read."""
+        return usbhost is not None and self.ours and usbhost.active()
 
     def switch(self, on):
-        if usbhost is None:
+        if usbhost is None or self.stuck:
             return
-        if self.stuck:
+        if on and usbhost.active():
+            self.error = "Another app is using USB"
             return
         self.error = ""
         try:
             if on:
                 self.changes = None
                 usbhost.start()
+                self.ours = True
             else:
                 self.let_go()
+                self.ours = False
                 usbhost.stop()
         except OSError as e:
             self.error = str(e)
@@ -292,6 +297,7 @@ class UsbKeyboardApp(App):
                     self.error = "%s: %s" % (type(e).__name__, e)
                 await asyncio.sleep_ms(TICK_MS)
             else:
+                self.ours = False
                 if self.devices or self.notch:  # another app switched it off
                     self.let_go()
                 await asyncio.sleep_ms(200)
@@ -336,7 +342,7 @@ class UsbKeyboardApp(App):
                     if self.options["numlock"] == "on":
                         device.locks = hid.NUM
                     self.light(i, device)
-                else:
+                elif d[1] == MOUSE:  # (a gamepad isn't for this app)
                     self.devices[i] = hid.Mouse(d[4])
 
     def forget(self, i):
