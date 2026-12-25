@@ -108,8 +108,9 @@ The build above plus:
 - **`events.mouse.MouseEvent`** (`0003`): a mouse's movement, wheel and buttons.
 - The `ctx.texture` fix (`0002`).
 
-**Status:** serial worked on a badge on 2026-12-05. Keyboards, mice and hubs (2026-12-24) have
-only been compiled, never run on a badge.
+**Status:** built from a fresh clone and run on a badge on 2026-12-25: a keyboard with a hub in it, a
+mouse in that hub, and an Xbox 360 type gamepad on its own all work. A keyboard, mouse and gamepad
+together do not (see Limits). Serial (a TiDAL badge) worked on earlier builds and has not been retested on this one.
 
 `apps/usb_keyboard/` is the app that goes with it. It sends the keys as the Keyboard
 Hexpansion does. Copy the folder to `/apps/usb_keyboard/`, open **USB keyboard** and press C.
@@ -138,7 +139,8 @@ Limits:
 - USB host and the radio did not work together on dev (2026-12-05): J8 stopped answering
   until a reset.
 - The ESP32-S3 has 8 USB channels. A hub takes 2, and a keyboard or mouse 2. So media keys,
-  which take one more, are left out.
+  which take one more, are left out. A gamepad doesn't work at the same time as a keyboard and mouse in
+  a hub (tried 2026-12-25), most likely because there are no channels left for it.
 - A USB-A plug needs an adapter to USB-C made for hosts ("OTG"), or the badge doesn't see that
   something is there and gives no 5 V.
 
