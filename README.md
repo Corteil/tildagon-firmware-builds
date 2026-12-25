@@ -131,6 +131,22 @@ one, and grey when USB is off. The badge's left and right buttons change the pag
 
 Tests: `python3 apps/usb_keyboard/tests/test_usb_keyboard.py`.
 
+`apps/usb_gamepad/` tests and sets up a wired gamepad (Xbox 360 type). Copy the folder to
+`/apps/usb_gamepad/`, open **USB gamepad** and press C. Left and right change the page:
+
+- **Setup**: asks for the button marked A, then B, as a gamepad can't say whether its letters are laid out
+  as Xbox's or Nintendo's. It is saved in the badge's settings as `gamepad_labels` (`"xbox"` or
+  `"nintendo"`), for any app to read. Ace: HDMI does.
+- **Button test**: a drawing of the gamepad. Yellow is down, green has been pressed.
+- **Stick test**: where each stick has been, and how far off centre it rests.
+
+USB is on only while this app is open, so it doesn't take the gamepad's reports from a game. If USB keyboard is on,
+switch it off there first.
+
+Tried on a 2024 badge on 2026-12-25 with a gamepad that has Nintendo letters: setup and both tests work.
+
+Tests: `python3 apps/usb_gamepad/tests/test_usb_gamepad.py`.
+
 While USB host is on, a computer can still reach the badge through a hexpansion port with the
 [Serial link](https://github.com/Corteil/tildagon-serial-link) app.
 
