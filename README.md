@@ -61,7 +61,7 @@ it again.
 ### 2026-v2.2.1-rc1-mirror
 
 Made for the 2026 badge. The base board is the same on the 2024 badge and the firmware checks which
-top board is fitted, so it should work there too, but it has not been tried on one. Base **v2.2.1-rc1** (`ee80b27`), plus, in this order:
+top board is fitted, so it runs there too: the usbhost build below was tried on both on 2026-12-25. Base **v2.2.1-rc1** (`ee80b27`), plus, in this order:
 
 | PR | What | Commit |
 |---|---|---|
@@ -112,7 +112,9 @@ The build above plus:
 **Status:** built from a fresh clone and run on a badge on 2026-12-25: a keyboard with a hub in it, a
 mouse in that hub, and an Xbox 360 type gamepad on its own all work. A keyboard, mouse and gamepad
 together do not (see Limits). Serial works too: a TiDAL badge answered 200 commands out of 200. That was a
-2026 badge; it has not been tried on a 2024 one.
+2026 badge. On a 2024 badge the buttons, lights, Wi-Fi, a keyboard, a gamepad and the HDMI hexpansion work.
+
+Release: `v2.2.1-rc1-usbhost`, a test release.
 
 `apps/usb_keyboard/` is the app that goes with it. It sends the keys as the Keyboard
 Hexpansion does. Copy the folder to `/apps/usb_keyboard/`, open **USB keyboard** and press C.
