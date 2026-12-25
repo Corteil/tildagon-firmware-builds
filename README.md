@@ -60,7 +60,8 @@ it again.
 
 ### 2026-v2.2.1-rc1-mirror
 
-For the 2026 badge. Base **v2.2.1-rc1** (`ee80b27`), plus, in this order:
+Made for the 2026 badge. The base board is the same on the 2024 badge and the firmware checks which
+top board is fitted, so it should work there too, but it has not been tried on one. Base **v2.2.1-rc1** (`ee80b27`), plus, in this order:
 
 | PR | What | Commit |
 |---|---|---|
@@ -110,7 +111,8 @@ The build above plus:
 
 **Status:** built from a fresh clone and run on a badge on 2026-12-25: a keyboard with a hub in it, a
 mouse in that hub, and an Xbox 360 type gamepad on its own all work. A keyboard, mouse and gamepad
-together do not (see Limits). Serial (a TiDAL badge) worked on earlier builds and has not been retested on this one.
+together do not (see Limits). Serial works too: a TiDAL badge answered 200 commands out of 200. That was a
+2026 badge; it has not been tried on a 2024 one.
 
 `apps/usb_keyboard/` is the app that goes with it. It sends the keys as the Keyboard
 Hexpansion does. Copy the folder to `/apps/usb_keyboard/`, open **USB keyboard** and press C.
@@ -136,8 +138,9 @@ Limits:
 
 - While it is on, the computer on the other port is cut off (one USB controller for both):
   no REPL, no `mpremote`. It is off after a restart.
-- USB host and the radio did not work together on dev (2026-12-05): J8 stopped answering
-  until a reset.
+- USB host and the radio did not work together in one early test (2026-12-05): J8 stopped answering
+  until a reset. A game over ESP-NOW with a gamepad in J8 worked on 2026-12-25. USB host with Wi-Fi
+  has not been retested.
 - The ESP32-S3 has 8 USB channels. A hub takes 2, and a keyboard or mouse 2. So media keys,
   which take one more, are left out. A gamepad doesn't work at the same time as a keyboard and mouse in
   a hub (tried 2026-12-25), most likely because there are no channels left for it.
@@ -154,3 +157,9 @@ First test, in this order, with a computer on the other port to copy files first
 5. Switch off with everything plugged in: the REPL comes back. Then on again, and unplug and
    replug each.
 6. The TiDAL with brain slug's `usb_demo.py`, to check serial still works.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The files in `builds/*/resolutions/` and the patches are changes to
+[the badge firmware](https://github.com/emfcamp/badge-2024-software) (MIT, copyright Electromagnetic Field) and to
+MicroPython (MIT), and stay under those licences.
