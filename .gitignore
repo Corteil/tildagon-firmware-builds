@@ -2,3 +2,4 @@ work/
 out/
 *.flat
 build.log
+__pycache__/

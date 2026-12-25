@@ -1,0 +1,13 @@
+[app]
+name = "USB keyboard"
+category = "Apps"
+
+[entry]
+class = "UsbKeyboardApp"
+
+[metadata]
+author = "Corteil"
+license = "MIT"
+url = "https://github.com/Corteil/tildagon-firmware-builds"
+description = "A USB keyboard and mouse on the badge's second USB-C port"
+version = "0.1.1"

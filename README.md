@@ -96,3 +96,59 @@ merged head `8f3f3ae`, `micropython.bin` 2,296,096 bytes (10% of the
 resolutions touch. Replaying the recipe gives the same tree as the hand
 merge it was taken from (`73eb04a`). The binaries are attached to the
 GitHub release `2026-v2.2.1-rc1-mirror`.
+
+### 2026-v2.2.1-rc1-usbhost
+
+The build above plus:
+
+- **`usbhost`** (`patches/0001`, `0003`): the second USB-C port (J8) as a USB host. It
+  takes one USB serial device (such as the 2022 TiDAL badge in tildagon-brain-slug), and up to
+  four keyboards and mice, directly or behind a hub. The functions are listed at the top of
+  `drivers/tildagon_usb/tildagon_usbhost.c`.
+- **`events.mouse.MouseEvent`** (`0003`): a mouse's movement, wheel and buttons.
+- The `ctx.texture` fix (`0002`).
+
+**Status:** serial worked on a badge on 2026-12-05. Keyboards, mice and hubs (2026-12-24) have
+only been compiled, never run on a badge.
+
+`apps/usb_keyboard/` is the app that goes with it. It sends the keys as the Keyboard
+Hexpansion does. Copy the folder to `/apps/usb_keyboard/`, open **USB keyboard** and press C.
+On the main page the keyboard and the mouse are each green when plugged in, amber while it waits for
+one, and grey when USB is off. The badge's left and right buttons change the page:
+
+- **Options**: C to change them, then up and down to pick, left and right to change, and C when done.
+  They are saved: the layout (UK or US), Num Lock when a keyboard is plugged in, the mouse's speed,
+  which hand it is for, and which way the wheel goes. With Num Lock on, the Raspberry Pi keyboard's
+  letters on the right type numbers.
+- **Keyboard test**: a drawing of the keys. Yellow is down, green has been pressed. It names the last
+  key as it would be typed, with its USB number, and counts the most keys down at once.
+  C clears it. Keys that aren't in the drawing still show their number.
+- **Mouse test**: the buttons, a pointer, marks where it was clicked, the total movement and wheel
+  turns, and the time between two left clicks. It shows what apps get, so after the options.
+
+Tests: `python3 apps/usb_keyboard/tests/test_usb_keyboard.py`.
+
+While USB host is on, a computer can still reach the badge through a hexpansion port with the
+[Serial link](https://github.com/Corteil/tildagon-serial-link) app.
+
+Limits:
+
+- While it is on, the computer on the other port is cut off (one USB controller for both):
+  no REPL, no `mpremote`. It is off after a restart.
+- USB host and the radio did not work together on dev (2026-12-05): J8 stopped answering
+  until a reset.
+- The ESP32-S3 has 8 USB channels. A hub takes 2, and a keyboard or mouse 2. So media keys,
+  which take one more, are left out.
+- A USB-A plug needs an adapter to USB-C made for hosts ("OTG"), or the badge doesn't see that
+  something is there and gives no 5 V.
+
+First test, in this order, with a computer on the other port to copy files first:
+
+1. `tildagon/usb_startstop.py` from brain slug with J8 empty: the REPL comes back each time.
+2. The mouse alone in J8: the page says `1 mouse`; move, click, wheel on the mouse test page.
+3. The Raspberry Pi keyboard alone: `1 keyboard`. This is the first test of a hub. Every key on
+   the keyboard test page.
+4. The mouse in the keyboard's own socket: `1 keyboard, 1 mouse`.
+5. Switch off with everything plugged in: the REPL comes back. Then on again, and unplug and
+   replug each.
+6. The TiDAL with brain slug's `usb_demo.py`, to check serial still works.
