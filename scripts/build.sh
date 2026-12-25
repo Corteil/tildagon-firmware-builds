@@ -57,17 +57,35 @@ if [ "$MERGE" = 1 ]; then
         fi
     done
 
+    # Our own changes to the badge repo: builds/<name>/patches/*.patch, in name order.
+    for p in "$RECIPE"/patches/*.patch; do
+        [ -e "$p" ] || continue
+        echo "== Applying $(basename "$p")"
+        git apply --index "$p"
+        git commit -q -m "Apply $(basename "$p")"
+    done
+
     git submodule update --init micropython
     (cd micropython/lib && git submodule init >/dev/null && git submodule update micropython-lib)
     ./scripts/firstTime.sh
+
+    # Our own changes to MicroPython, after upstream's: builds/<name>/micropython-patches/*.diff
+    for p in "$RECIPE"/micropython-patches/*.diff; do
+        [ -e "$p" ] || continue
+        echo "== Applying micropython $(basename "$p")"
+        (cd micropython && git apply "$p")
+    done
 fi
 
 cd "$SRC"
+# A tree built before keeps its settings and frozen names: changed sdkconfig files
+# would be ignored, and new names clash.
+B=$SRC/micropython/ports/esp32/build-tildagon
+rm -rf "$B/sdkconfig" "$B/frozen_content.c" "$B/frozen_mpy"
 echo "== Building in $IDF_IMAGE"
 $DOCKER run --rm --env TARGET=esp32s3 -v "$SRC":/firmware \
     -u "$(id -u):$(id -g)" -e HOME=/tmp "$IDF_IMAGE" "$@"
 
-B=$SRC/micropython/ports/esp32/build-tildagon
 mkdir -p "$OUT"
 cp "$B/micropython.bin" "$B/micropython.elf" "$B/bootloader/bootloader.bin" \
    "$B/partition_table/partition-table.bin" "$B/ota_data_initial.bin" "$OUT/"
@@ -80,6 +98,9 @@ cp "$B/flash_args" "$OUT/" 2>/dev/null || true
     echo "head:   $(git rev-parse HEAD)"
     echo "image:  $IDF_IMAGE"
     echo "prs:    $(echo $PRS)"
+    for p in "$RECIPE"/patches/*.patch "$RECIPE"/micropython-patches/*.diff; do
+        [ -e "$p" ] && echo "patch:  $(basename "$p")  $(sha256sum "$p" | cut -c1-16)"
+    done
     git log --oneline --first-parent "$BASE..HEAD"
 } > "$OUT/BUILD_INFO.txt"
 ls -l "$OUT"

@@ -1,0 +1,42 @@
+diff --git a/tildagon/mpconfigboard.cmake b/tildagon/mpconfigboard.cmake
+index 74b5d9e..c2f7a59 100644
+--- a/tildagon/mpconfigboard.cmake
++++ b/tildagon/mpconfigboard.cmake
+@@ -23,8 +23,37 @@ file(
+         BASE_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
+ )
+ 
++# ESP-IDF 5.5.1's USB host restarts the badge if a device goes away after its enumeration
++# failed (a gamepad that connects, drops and connects as it starts up): the root port is still
++# marked as having a device, which isn't in the list any more, and that is an ESP_ERROR_CHECK.
++# Use a copy of the component where that is an ordinary unplugging.
++set(USB_COPY "${CMAKE_BINARY_DIR}/idf-patched/usb")
++file(COPY "$ENV{IDF_PATH}/components/usb" DESTINATION "${CMAKE_BINARY_DIR}/idf-patched")
++file(READ "$ENV{IDF_PATH}/components/usb/hub.c" USB_HUB_C)
++set(USB_GONE_OLD "ESP_ERROR_CHECK(dev_tree_node_dev_gone(NULL, 0));")
++set(USB_GONE_NEW "if (dev_tree_node_dev_gone(NULL, 0) != ESP_OK) {
++                HUB_DRIVER_ENTER_CRITICAL();
++                p_hub_driver_obj->dynamic.port_reqs |= PORT_REQ_RECOVER;
++                p_hub_driver_obj->dynamic.flags.actions |= HUB_DRIVER_ACTION_ROOT_REQ;
++                HUB_DRIVER_EXIT_CRITICAL();
++            }")
++set(USB_RECOVER_OLD "ESP_ERROR_CHECK(hcd_port_recover(p_hub_driver_obj->constant.root_port_hdl));")
++set(USB_RECOVER_NEW "if (hcd_port_recover(p_hub_driver_obj->constant.root_port_hdl) != ESP_OK) {
++            ESP_LOGE(HUB_DRIVER_TAG, \"Root port did not recover: restart the USB host\");
++            return;
++        }")
++foreach(WHAT GONE RECOVER)
++    string(FIND "${USB_HUB_C}" "${USB_${WHAT}_OLD}" USB_AT)
++    if(USB_AT EQUAL -1)
++        message(FATAL_ERROR "ESP-IDF's usb/hub.c has changed: check the USB host fix in mpconfigboard.cmake")
++    endif()
++    string(REPLACE "${USB_${WHAT}_OLD}" "${USB_${WHAT}_NEW}" USB_HUB_C "${USB_HUB_C}")
++endforeach()
++file(WRITE "${USB_COPY}/hub.c" "${USB_HUB_C}")
++
+ set(EXTRA_COMPONENT_DIRS
+     "${FIRMWARE_ROOT}/components/"
++    "${USB_COPY}"
+ )
+ 
+ 

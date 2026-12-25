@@ -1,0 +1,38 @@
+diff --git a/drivers/gc9a01/mp_uctx.c b/drivers/gc9a01/mp_uctx.c
+index 21cc514..d6ada3d 100644
+--- a/drivers/gc9a01/mp_uctx.c
++++ b/drivers/gc9a01/mp_uctx.c
+@@ -425,9 +425,12 @@ static mp_obj_t mp_ctx_in_fill(mp_obj_t self_in, mp_obj_t arg1, mp_obj_t arg2) {
+ }
+ MP_DEFINE_CONST_FUN_OBJ_3(mp_ctx_in_fill_obj, mp_ctx_in_fill);
+ 
++// ctx.texture(buffer, format, width, height, stride[, eid]): the buffer becomes the
++// source for the next fills. eid names the texture; one starting with "!" is updated in
++// place when its size and format match (no hash of the pixels, no new texture a frame).
++// It took exactly 6 arguments but asserted 7, so every call aborted the badge.
+ static mp_obj_t mp_ctx_texture(size_t n_args, const mp_obj_t *args) {
+     mp_buffer_info_t buffer_info;
+-    assert(n_args == 7);
+     mp_ctx_obj_t *self = MP_OBJ_TO_PTR(args[0]);
+ 
+     if (!mp_get_buffer(args[1], &buffer_info, MP_BUFFER_READ)) {
+@@ -437,11 +440,17 @@ static mp_obj_t mp_ctx_texture(size_t n_args, const mp_obj_t *args) {
+     int width = mp_obj_get_int(args[3]);
+     int height = mp_obj_get_int(args[4]);
+     int stride = mp_obj_get_int(args[5]);
+-    ctx_define_texture(self->ctx, NULL, width, height, stride, format,
++    const char *eid = (n_args > 6 && args[6] != mp_const_none) ? mp_obj_str_get_str(args[6]) : NULL;
++    // ctx copies height rows of the format's own row size, whatever stride says
++    if (width <= 0 || height <= 0 || width > 1024 || height > 1024 ||
++        (size_t)ctx_pixel_format_get_stride((CtxPixelFormat)format, width) * (size_t)height > buffer_info.len) {
++        mp_raise_ValueError(MP_ERROR_TEXT("buffer too small"));
++    }
++    ctx_define_texture(self->ctx, eid, width, height, stride, format,
+                        buffer_info.buf, NULL);
+     return args[0];
+ }
+-MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mp_ctx_texture_obj, 6, 6, mp_ctx_texture);
++MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mp_ctx_texture_obj, 6, 7, mp_ctx_texture);
+ 
+ static mp_obj_t mp_ctx_image(size_t n_args, const mp_obj_t *args) {
+     mp_ctx_obj_t *self = MP_OBJ_TO_PTR(args[0]);
