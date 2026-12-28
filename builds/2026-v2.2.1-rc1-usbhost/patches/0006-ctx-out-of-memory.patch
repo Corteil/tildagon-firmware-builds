@@ -1,0 +1,86 @@
+diff --git a/components/ctx/ctx.h b/components/ctx/ctx.h
+index d30f8a8..b64b598 100644
+--- a/components/ctx/ctx.h
++++ b/components/ctx/ctx.h
+@@ -11794,6 +11794,7 @@ struct _Ctx
+   CtxList          *deferred;
+   CtxList          *eid_db;
+   int               frame; /* used for texture lifetime */
++  int               texture_failed; /* no memory for the last texture defined */
+   uint32_t          bail;
+   CtxBackend       *backend_pushed;
+   CtxBuffer         texture[CTX_MAX_TEXTURES];
+@@ -22939,7 +22940,7 @@ ctx_rasterizer_define_texture (CtxRasterizer *rasterizer,
+ {
+   _ctx_texture_lock (); // we're using the same texture_source from all threads, keeping allocaitons down
+                         // need synchronizing (it could be better to do a pre-pass)
+-  ctx_texture_init (rasterizer->texture_source,
++  if (!ctx_texture_init (rasterizer->texture_source,
+                     eid,
+                     width,
+                     height,
+@@ -22951,10 +22952,17 @@ ctx_rasterizer_define_texture (CtxRasterizer *rasterizer,
+                     NULL,
+ #endif
+                     data,
+-                    ctx_buffer_pixels_free, (void*)23);
++                    ctx_buffer_pixels_free, (void*)23))
+                     /*  when userdata for ctx_buffer_pixels_free is 23, texture_init dups the data on
+                      *  use
+                      */
++  {
++    /* out of memory: leave the source as it is, set_texture would fall back to
++     * whatever is in the first texture slot */
++    rasterizer->backend.ctx->texture_failed = 1;
++    _ctx_texture_unlock ();
++    return;
++  }
+ 
+   ctx_rasterizer_set_texture (rasterizer, eid, 0.0f, 0.0f);
+ #if CTX_ENABLE_CM
+@@ -37534,6 +37542,8 @@ const char* ctx_texture_init (Ctx           *ctx,
+   if (freefunc == ctx_buffer_pixels_free && user_data == (void*)23)
+   {
+      uint8_t *tmp = (uint8_t*)ctx_malloc (data_len);
++     if (!tmp)
++       return NULL;
+      memcpy (tmp, pixels, data_len);
+      pixels = tmp;
+   }
+@@ -55176,6 +55186,11 @@ void ctx_define_texture (Ctx *ctx,
+     if (ctx->backend && (void*)ctx->backend->process != (void*)ctx_drawlist_process)
+     {
+        commands = (CtxEntry*)ctx_calloc (sizeof (CtxEntry), command_size);
++       if (!commands)
++       {
++         fprintf (stderr, "no memory for texture %s\n", eid);
++         return;
++       }
+     }
+     else
+     {
+@@ -55221,8 +55236,15 @@ void ctx_define_texture (Ctx *ctx,
+ 
+     if (ctx->backend && (void*)ctx->backend->process != (void*)ctx_drawlist_process)
+     {
++      ctx->texture_failed = 0;
+       ctx_process (ctx, commands);
+       ctx_free (commands);
++      if (ctx->texture_failed)
++      {
++        /* not added to eid_db, so that it is loaded again the next time */
++        fprintf (stderr, "no memory for texture %s\n", eid);
++        return;
++      }
+     }
+     else
+     {
+@@ -55230,6 +55252,8 @@ void ctx_define_texture (Ctx *ctx,
+     }
+ 
+     CtxEidInfo *eid_info = (CtxEidInfo*)ctx_calloc (sizeof (CtxEidInfo), 1);
++    if (!eid_info)
++      return;
+     eid_info->width      = width;
+     eid_info->height     = height;
+     eid_info->frame      = ctx->texture_cache->frame;

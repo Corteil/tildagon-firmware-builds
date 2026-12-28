@@ -108,6 +108,10 @@ The build above plus:
   `drivers/tildagon_usb/tildagon_usbhost.c`.
 - **`events.mouse.MouseEvent`** (`0003`): a mouse's movement, wheel and buttons.
 - The `ctx.texture` fix (`0002`).
+- **Pictures with too little memory** (`0006`, newer than the release below): the picture is left out,
+  where the badge used to restart. It is drawn once there is enough memory again.
+  Tested on a 2026 badge on 2026-12-28 by drawing 30 photos without freeing any. The keyboard, mouse and gamepad
+  have not been tried again with it.
 
 **Status:** built from a fresh clone and run on a badge on 2026-12-25: a keyboard with a hub in it, a
 mouse in that hub, and an Xbox 360 type gamepad on its own all work. A keyboard, mouse and gamepad
